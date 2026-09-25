@@ -4,16 +4,17 @@ use std::sync::{
     Arc, Mutex as StdMutex, RwLock as StdRwLock,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::{
     sync::{Mutex, broadcast, watch},
     task::JoinHandle,
 };
 
-use zephyrvox_http::{ApiClient, LoginRequest, LoginResult, ReqwestTransport};
+use zephyrvox_http::{ApiClient, HttpError, LoginRequest, LoginResult, ReqwestTransport};
 use zephyrvox_realtime::{
-    ClientEvent as RealtimeClientEvent, CommandAck, ConnectionStatus, ControlConnection,
-    RealtimeConfig, WebSocketConnector,
+    AccessToken, ClientEvent as RealtimeClientEvent, CommandAck, ConnectionStatus,
+    ControlConnection, RealtimeConfig, WebSocketConnector,
 };
 use zephyrvox_types::{ClientState, Metadata, Presence};
 use zephyrvox_voice::SessionKeyCache;
@@ -154,7 +155,8 @@ impl Client {
     ///
     /// The connection obtains its initial HTTP snapshot before the WebSocket
     /// task starts.  A reconnect changes the server-assigned control ID; hosts
-    /// must read the ID again before a voice mutation.
+    /// must read the ID again before a voice mutation. The facade refreshes
+    /// credentials and renews the WebSocket access lease before it expires.
     ///
     /// # Errors
     ///
@@ -302,6 +304,7 @@ impl Client {
         }
         self.spawn_event_relay(connection.subscribe_events(), generation)
             .await;
+        self.spawn_auth_lease_renewer(connection.clone()).await;
         *current = Some(connection.clone());
         Ok(connection)
     }
@@ -326,6 +329,15 @@ impl Client {
         let sender = self.inner.event_tx.clone();
         let task = tokio::spawn(async move {
             crate::events::relay_realtime_events(weak, receiver, sender, generation).await;
+        });
+        self.inner.tasks.lock().await.push(task);
+    }
+
+    /// Keeps the long-lived control socket's access-token lease alive.
+    async fn spawn_auth_lease_renewer(&self, control: ControlConnection) {
+        let api = self.inner.api.clone();
+        let task = tokio::spawn(async move {
+            renew_control_auth_lease(api, control).await;
         });
         self.inner.tasks.lock().await.push(task);
     }
@@ -356,5 +368,114 @@ impl Client {
             Some(session) => session.close_transport().await,
             None => Ok(()),
         }
+    }
+}
+
+const AUTH_LEASE_RENEWAL_MARGIN: Duration = Duration::from_secs(60);
+const AUTH_LEASE_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+/// Refreshes HTTP credentials and renews the matching WebSocket lease before expiry.
+async fn renew_control_auth_lease(api: ApiClient, control: ControlConnection) {
+    let mut status = control.subscribe_status();
+    loop {
+        let current_status = *status.borrow_and_update();
+        if current_status == ConnectionStatus::Closed {
+            return;
+        }
+        if !matches!(
+            current_status,
+            ConnectionStatus::Ready | ConnectionStatus::Syncing | ConnectionStatus::Live
+        ) {
+            if status.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+
+        let Some(expires_at) = control.access_expires_at() else {
+            if status.changed().await.is_err() {
+                return;
+            }
+            continue;
+        };
+        let delay = auth_lease_renewal_delay(expires_at);
+        if !delay.is_zero() {
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                changed = status.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if *status.borrow() == ConnectionStatus::Closed {
+            return;
+        }
+        let tokens = match api.auth().refresh().await {
+            Ok(tokens) => tokens,
+            Err(HttpError::AuthenticationRequired | HttpError::AuthExpired | HttpError::Closed) => {
+                return;
+            }
+            Err(_) => {
+                if !wait_for_auth_lease_retry(&mut status).await {
+                    return;
+                }
+                continue;
+            }
+        };
+        let Ok(access_token) = AccessToken::new(tokens.access_token().as_str().to_owned()) else {
+            return;
+        };
+        loop {
+            let current_status = *status.borrow_and_update();
+            if current_status == ConnectionStatus::Closed {
+                return;
+            }
+            if !matches!(
+                current_status,
+                ConnectionStatus::Ready | ConnectionStatus::Syncing | ConnectionStatus::Live
+            ) {
+                if status.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            if control.update_access(access_token.clone()).await.is_ok() {
+                break;
+            }
+            if *status.borrow() == ConnectionStatus::Closed
+                || !wait_for_auth_lease_retry(&mut status).await
+            {
+                return;
+            }
+        }
+    }
+}
+
+/// Computes a wall-clock delay that leaves a safety margin before token expiry.
+fn auth_lease_renewal_delay(expires_at_unix_ms: i64) -> Duration {
+    let now_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(i64::MAX);
+    let margin_ms = i64::try_from(AUTH_LEASE_RENEWAL_MARGIN.as_millis()).unwrap_or(i64::MAX);
+    Duration::from_millis(
+        expires_at_unix_ms
+            .saturating_sub(now_unix_ms)
+            .saturating_sub(margin_ms)
+            .max(0) as u64,
+    )
+}
+
+/// Retries a transient auth refresh/update failure, but wakes promptly on reconnect or shutdown.
+async fn wait_for_auth_lease_retry(status: &mut watch::Receiver<ConnectionStatus>) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(AUTH_LEASE_RETRY_DELAY) => true,
+        changed = status.changed() => changed.is_ok(),
     }
 }
