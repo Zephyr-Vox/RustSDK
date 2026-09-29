@@ -61,6 +61,14 @@ where
     Ok(avatar.filter(|avatar| !avatar.is_empty()))
 }
 
+fn deserialize_vec_or_null<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// A server-scoped role definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Role {
@@ -153,8 +161,10 @@ pub struct SelfUserState {
     /// The current user's identity.
     pub user: User,
     /// Server role keys assigned to the current user.
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
     pub server_role_keys: Vec<String>,
     /// Effective server permissions.
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
     pub server_permissions: Vec<String>,
     /// Current user's presence.
     pub presence: Presence,
