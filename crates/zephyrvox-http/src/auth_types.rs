@@ -134,7 +134,7 @@ pub struct UserDetail {
     /// Nickname.
     pub nickname: String,
     /// Optional avatar.
-    #[serde(deserialize_with = "deserialize_optional_avatar")]
+    #[serde(default, deserialize_with = "deserialize_optional_avatar")]
     pub avatar: Option<String>,
     /// Assigned role keys.
     pub roles: Vec<String>,

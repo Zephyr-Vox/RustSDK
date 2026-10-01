@@ -35,7 +35,7 @@ pub struct User {
     /// Display nickname.
     pub nickname: String,
     /// Optional avatar reference.
-    #[serde(deserialize_with = "deserialize_optional_avatar")]
+    #[serde(default, deserialize_with = "deserialize_optional_avatar")]
     pub avatar: Option<String>,
 }
 
@@ -47,7 +47,7 @@ pub struct UserPresence {
     /// Display nickname.
     pub nickname: String,
     /// Optional avatar reference.
-    #[serde(deserialize_with = "deserialize_optional_avatar")]
+    #[serde(default, deserialize_with = "deserialize_optional_avatar")]
     pub avatar: Option<String>,
     /// Privacy-projected presence.
     pub presence: Presence,
