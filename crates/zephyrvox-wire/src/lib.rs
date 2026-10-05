@@ -10,8 +10,9 @@ mod server_card;
 
 pub use constants::{
     CHANNEL_HEADER_SIZE, HEARTBEAT_STREAM_TYPE, MAGIC, MAGIC_TEXT, MAX_PACKET_SIZE,
-    MAX_PAYLOAD_ENCRYPTED, MAX_PAYLOAD_PLAINTEXT, OUTER_HEADER_SIZE, PROTOCOL_VERSION, TAG_SIZE,
-    is_business_stream_type, max_payload,
+    MAX_PAYLOAD_ENCRYPTED, MAX_PAYLOAD_PLAINTEXT, OUTER_HEADER_SIZE, PATH_CHALLENGE_FLAG,
+    PATH_RESPONSE_FLAG, PATH_TOKEN_SIZE, PROTOCOL_VERSION, TAG_SIZE, is_business_stream_type,
+    max_payload,
 };
 pub use envelope::{ApiEnvelope, ApiError, EnvelopeError};
 pub use headers::{

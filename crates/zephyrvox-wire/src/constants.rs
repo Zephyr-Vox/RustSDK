@@ -29,6 +29,15 @@ pub const MAX_PAYLOAD_PLAINTEXT: usize = MAX_PACKET_SIZE - OUTER_HEADER_SIZE - C
 /// Reserved stream type for voice heartbeats.
 pub const HEARTBEAT_STREAM_TYPE: u8 = 0;
 
+/// Channel header flag for server-to-client path validation challenges.
+pub const PATH_CHALLENGE_FLAG: u8 = 0x01;
+
+/// Channel header flag for client-to-server path validation responses.
+pub const PATH_RESPONSE_FLAG: u8 = 0x02;
+
+/// Fixed byte length of a path-validation challenge or response token.
+pub const PATH_TOKEN_SIZE: usize = 16;
+
 /// Returns the payload limit for the selected packet protection mode.
 pub const fn max_payload(encrypted: bool) -> usize {
     if encrypted {

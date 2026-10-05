@@ -3,8 +3,8 @@ use bytes::Bytes;
 use crate::{PacketCodec, PacketError, crypto};
 use zephyrvox_types::{SessionId, Snowflake, StreamTypeId, VoiceSessionId};
 use zephyrvox_wire::{
-    CHANNEL_HEADER_SIZE, MAGIC, MAX_PACKET_SIZE, OUTER_HEADER_SIZE, PROTOCOL_VERSION, TAG_SIZE,
-    is_business_stream_type,
+    CHANNEL_HEADER_SIZE, MAGIC, MAX_PACKET_SIZE, OUTER_HEADER_SIZE, PATH_CHALLENGE_FLAG,
+    PATH_RESPONSE_FLAG, PATH_TOKEN_SIZE, PROTOCOL_VERSION, TAG_SIZE, is_business_stream_type,
 };
 
 /// Why a server-to-client control packet stopped the media session.
@@ -45,6 +45,10 @@ pub enum PacketControl {
     Heartbeat,
     /// A one-byte best-effort server revocation notification.
     Revocation(RevocationReason),
+    /// A server-to-client path validation challenge carrying a 16-byte token.
+    PathChallenge([u8; PATH_TOKEN_SIZE]),
+    /// A client-to-server path validation response echoing a 16-byte token.
+    PathResponse([u8; PATH_TOKEN_SIZE]),
 }
 
 /// A validated server-to-client packet before it is projected to media.
@@ -159,9 +163,6 @@ impl PacketCodec {
         let stream_type = StreamTypeId::new(body[0]);
         let channel_seq = u16::from_be_bytes([body[1], body[2]]);
         let flags = body[3];
-        if flags != 0 {
-            return Err(PacketError::InvalidFlags);
-        }
         let speaker_raw = u64::from_be_bytes(
             body[4..12]
                 .try_into()
@@ -169,17 +170,41 @@ impl PacketCodec {
         );
         let payload = &body[CHANNEL_HEADER_SIZE..];
         if stream_type.is_heartbeat() {
-            if channel_seq != 0
-                || speaker_raw != 0
-                || payload.len() > 1
-                || (client_to_server && !payload.is_empty())
-            {
+            if channel_seq != 0 || speaker_raw != 0 {
                 return Err(PacketError::InvalidControlPacket);
             }
-            let control = if payload.is_empty() {
-                PacketControl::Heartbeat
-            } else {
-                PacketControl::Revocation(RevocationReason::from_wire(payload[0]))
+            let control = match (flags, client_to_server) {
+                (0, true) => {
+                    if !payload.is_empty() {
+                        return Err(PacketError::InvalidControlPacket);
+                    }
+                    PacketControl::Heartbeat
+                }
+                (0, false) => {
+                    if payload.is_empty() {
+                        PacketControl::Heartbeat
+                    } else if payload.len() == 1 {
+                        PacketControl::Revocation(RevocationReason::from_wire(payload[0]))
+                    } else {
+                        return Err(PacketError::InvalidControlPacket);
+                    }
+                }
+                (PATH_CHALLENGE_FLAG, false) => {
+                    let token: [u8; PATH_TOKEN_SIZE] = payload
+                        .try_into()
+                        .map_err(|_| PacketError::InvalidControlPacket)?;
+                    PacketControl::PathChallenge(token)
+                }
+                (PATH_RESPONSE_FLAG, true) => {
+                    let token: [u8; PATH_TOKEN_SIZE] = payload
+                        .try_into()
+                        .map_err(|_| PacketError::InvalidControlPacket)?;
+                    PacketControl::PathResponse(token)
+                }
+                (PATH_CHALLENGE_FLAG, true) | (PATH_RESPONSE_FLAG, false) => {
+                    return Err(PacketError::InvalidControlPacket);
+                }
+                _ => return Err(PacketError::InvalidFlags),
             };
             return Ok(DecodedPacket {
                 session_id,
@@ -191,6 +216,9 @@ impl PacketCodec {
                 payload: Bytes::copy_from_slice(payload),
                 control: Some(control),
             });
+        }
+        if flags != 0 {
+            return Err(PacketError::InvalidFlags);
         }
         if !is_business_stream_type(stream_type.get())
             || !self.allowed_stream_types[stream_type.get() as usize]

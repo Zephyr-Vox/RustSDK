@@ -16,7 +16,7 @@ use crate::{
 };
 use bytes::Bytes;
 use zephyrvox_types::{InboundMedia, StreamTypeId, VoiceEndpoint, VoiceSessionId};
-use zephyrvox_wire::MAX_PACKET_SIZE;
+use zephyrvox_wire::{MAX_PACKET_SIZE, PATH_TOKEN_SIZE};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const RECEIVE_BUFFER_SIZE: usize = MAX_PACKET_SIZE + 256;
@@ -173,8 +173,29 @@ pub(crate) async fn run(
             received = socket.recv(&mut buffer) => {
                 match received {
                     Ok(length) => {
-                        if !handle_inbound(&inner, &codec, &mut replay, &buffer[..length]) {
-                            return;
+                        match handle_inbound(&inner, &codec, &mut replay, &buffer[..length]) {
+                            InboundAction::Continue => {}
+                            InboundAction::Stop => return,
+                            InboundAction::SendPathResponse(token) => {
+                                let result = tokio::select! {
+                                    biased;
+                                    changed = stop_rx.changed() => {
+                                        finish(&inner, status_after_stop(changed, &stop_rx));
+                                        return;
+                                    }
+                                    result = send_path_response(
+                                        &socket,
+                                        &codec,
+                                        &mut transport_sequence,
+                                        &mut last_outbound,
+                                        &token,
+                                    ) => result,
+                                };
+                                if result.is_err() {
+                                    finish(&inner, VoiceStatus::Disconnected);
+                                    return;
+                                }
+                            }
                         }
                     }
                     Err(_) => {
@@ -310,32 +331,61 @@ fn status_after_stop(
     }
 }
 
+/// Writes one `PATH_RESPONSE` echoing the server's path-validation token and
+/// advances the client transport sequence.
+async fn send_path_response(
+    socket: &UdpSocket,
+    codec: &PacketCodec,
+    transport_sequence: &mut u64,
+    last_outbound: &mut Instant,
+    token: &[u8; PATH_TOKEN_SIZE],
+) -> Result<(), VoiceError> {
+    let sequence = reserve_transport_sequence(transport_sequence)?;
+    let packet = codec.encode_path_response(sequence, token)?;
+    socket.send(&packet).await.map_err(VoiceError::Transport)?;
+    *last_outbound = Instant::now();
+    Ok(())
+}
+
+/// Outcome of validating and projecting one inbound UDP datagram.
+enum InboundAction {
+    /// Keep running the worker loop.
+    Continue,
+    /// Stop the worker loop (e.g. after server revocation).
+    Stop,
+    /// Reply immediately with a c2s `PATH_RESPONSE` echoing this token.
+    SendPathResponse([u8; PATH_TOKEN_SIZE]),
+}
+
 /// Authenticates, replay-checks, and projects one received datagram.
 ///
-/// Returns `false` after a revocation because the worker must not continue to
-/// service sends or heartbeats once the server has withdrawn voice authority.
+/// Returns [`InboundAction::Stop`] after a revocation because the worker must
+/// not continue to service sends or heartbeats once the server has withdrawn
+/// voice authority.
 fn handle_inbound(
     inner: &SessionInner,
     codec: &PacketCodec,
     replay: &mut ReplayWindow,
     datagram: &[u8],
-) -> bool {
+) -> InboundAction {
     let packet = match codec.decode_server(datagram) {
         Ok(packet) => packet,
-        Err(_) => return true,
+        Err(_) => return InboundAction::Continue,
     };
     if !replay.accept(packet.transport_seq) {
-        return true;
+        return InboundAction::Continue;
     }
     match packet.control {
-        Some(PacketControl::Heartbeat) => true,
+        Some(PacketControl::Heartbeat) => InboundAction::Continue,
+        Some(PacketControl::PathChallenge(token)) => InboundAction::SendPathResponse(token),
+        Some(PacketControl::PathResponse(_)) => InboundAction::Continue,
         Some(PacketControl::Revocation(reason)) => {
             finish(inner, VoiceStatus::Revoked(reason));
-            false
+            InboundAction::Stop
         }
         None => {
             let Some(speaker_id) = packet.speaker_id else {
-                return true;
+                return InboundAction::Continue;
             };
             let media_tx = inner
                 .media_tx
@@ -352,7 +402,7 @@ fn handle_inbound(
                     payload: packet.payload,
                 });
             }
-            true
+            InboundAction::Continue
         }
     }
 }
