@@ -231,6 +231,9 @@ impl PacketCodec {
         {
             return Err(PacketError::UnknownStreamType(stream_type.get()));
         }
+        if payload_length == 0 {
+            return Err(PacketError::EmptyPayload);
+        }
         if payload_length > max_payload {
             return Err(PacketError::PayloadTooLarge {
                 actual: payload_length,

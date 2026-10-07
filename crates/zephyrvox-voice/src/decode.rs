@@ -233,6 +233,9 @@ impl PacketCodec {
         } else {
             Some(Snowflake::new(speaker_raw).map_err(|_| PacketError::InvalidSpeaker)?)
         };
+        if payload.is_empty() {
+            return Err(PacketError::EmptyPayload);
+        }
         if payload.len() > self.max_payload {
             return Err(PacketError::PayloadTooLarge {
                 actual: payload.len(),

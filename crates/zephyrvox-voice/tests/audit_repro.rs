@@ -7,7 +7,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use tokio::{net::UdpSocket, time::timeout};
 use zephyrvox_types::StreamTypeId;
-use zephyrvox_voice::{PacketCodec, VoiceSession};
+use zephyrvox_voice::{PacketCodec, PacketError, VoiceSession};
 use zephyrvox_wire::{CHANNEL_HEADER_SIZE, MAGIC, OUTER_HEADER_SIZE, PROTOCOL_VERSION};
 
 const PATH_CHALLENGE_FLAG: u8 = 1;
@@ -146,4 +146,32 @@ async fn repro_p0_1_path_challenge_response_handshake() {
     assert_eq!(frame.payload.as_ref(), b"hello");
 
     session.close().await.expect("close");
+}
+
+/// P2-16: CommunityServer UDPServer.validInboundChannel rejects empty media
+/// payloads (len(payload) == 0) for business streams 1..=255.
+#[test]
+fn repro_p2_16_empty_media_payload_rejected_on_encode_and_decode() {
+    let config = support::streams(support::plain_config(40_100));
+    let codec = PacketCodec::from_config(&config, None).expect("codec");
+
+    let encoded = codec.encode_media(1, 0, StreamTypeId::new(1), b"");
+    assert!(
+        encoded.is_err(),
+        "empty media payload must be rejected on encode, got {encoded:?}"
+    );
+
+    // Manually build a raw plaintext media packet with 0-byte payload.
+    let mut raw = vec![0_u8; OUTER_HEADER_SIZE + CHANNEL_HEADER_SIZE];
+    raw[..4].copy_from_slice(&MAGIC);
+    raw[4] = PROTOCOL_VERSION;
+    raw[6..22].copy_from_slice(support::session_id().as_bytes());
+    raw[22..30].copy_from_slice(&1_u64.to_be_bytes());
+    raw[30] = 1; // stream_type = 1
+    raw[34..42].copy_from_slice(&42_u64.to_be_bytes()); // speaker_id = 42
+    let decoded = codec.decode_server(&raw);
+    assert!(
+        matches!(decoded, Err(PacketError::InvalidControlPacket) | Err(_)),
+        "empty media payload must be rejected on decode, got {decoded:?}"
+    );
 }

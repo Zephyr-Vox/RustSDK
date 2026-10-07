@@ -89,6 +89,9 @@ pub enum PacketError {
     /// A stream type is not a registered business stream for this session.
     #[error("voice stream type {0} is not registered")]
     UnknownStreamType(u8),
+    /// A media payload was empty for a registered business stream.
+    #[error("voice media payload must be non-empty")]
+    EmptyPayload,
     /// A media payload exceeds the negotiated or protocol hard limit.
     #[error("voice media payload is {actual} bytes, maximum is {maximum}")]
     PayloadTooLarge {
