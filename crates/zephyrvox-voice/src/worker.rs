@@ -1,13 +1,13 @@
 use std::{
     collections::HashMap,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use tokio::{
     net::{UdpSocket, lookup_host},
     sync::{broadcast, mpsc, oneshot, watch},
-    time::{self, MissedTickBehavior},
+    time::{self, Instant},
 };
 
 use crate::{
@@ -129,9 +129,8 @@ pub(crate) async fn run(
     publish_status(&inner, VoiceStatus::Active);
     let _ = started_tx.send(Ok(()));
 
-    let heartbeat_start = time::Instant::now() + HEARTBEAT_INTERVAL;
-    let mut heartbeat = time::interval_at(heartbeat_start, HEARTBEAT_INTERVAL);
-    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let heartbeat = time::sleep_until(last_outbound + HEARTBEAT_INTERVAL);
+    tokio::pin!(heartbeat);
     let mut buffer = vec![0_u8; RECEIVE_BUFFER_SIZE];
 
     loop {
@@ -169,6 +168,7 @@ pub(crate) async fn run(
                 ).await {
                     return;
                 }
+                heartbeat.as_mut().reset(last_outbound + HEARTBEAT_INTERVAL);
             }
             received = socket.recv(&mut buffer) => {
                 match received {
@@ -195,6 +195,7 @@ pub(crate) async fn run(
                                     finish(&inner, VoiceStatus::Disconnected);
                                     return;
                                 }
+                                heartbeat.as_mut().reset(last_outbound + HEARTBEAT_INTERVAL);
                             }
                         }
                     }
@@ -204,26 +205,25 @@ pub(crate) async fn run(
                     }
                 }
             }
-            _ = heartbeat.tick() => {
-                if last_outbound.elapsed() >= HEARTBEAT_INTERVAL {
-                    let result = tokio::select! {
-                        biased;
-                        changed = stop_rx.changed() => {
-                            finish(&inner, status_after_stop(changed, &stop_rx));
-                            return;
-                        }
-                        result = send_heartbeat(
-                            &socket,
-                            &codec,
-                            &mut transport_sequence,
-                            &mut last_outbound,
-                        ) => result,
-                    };
-                    if result.is_err() {
-                        finish(&inner, VoiceStatus::Disconnected);
+            () = &mut heartbeat => {
+                let result = tokio::select! {
+                    biased;
+                    changed = stop_rx.changed() => {
+                        finish(&inner, status_after_stop(changed, &stop_rx));
                         return;
                     }
+                    result = send_heartbeat(
+                        &socket,
+                        &codec,
+                        &mut transport_sequence,
+                        &mut last_outbound,
+                    ) => result,
+                };
+                if result.is_err() {
+                    finish(&inner, VoiceStatus::Disconnected);
+                    return;
                 }
+                heartbeat.as_mut().reset(last_outbound + HEARTBEAT_INTERVAL);
             }
         }
     }
