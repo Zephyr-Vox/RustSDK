@@ -82,8 +82,17 @@ impl ReqwestTransport {
     }
 
     async fn send_inner(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let host_matches = match request.url().host_str() {
+            Some(host) if self.expected_host.contains(':') => {
+                host.strip_prefix('[')
+                    .and_then(|inner| inner.strip_suffix(']'))
+                    == Some(self.expected_host.as_str())
+            }
+            Some(host) => host == self.expected_host.as_str(),
+            None => false,
+        };
         if request.url().scheme() != self.expected_scheme
-            || request.url().host_str() != Some(self.expected_host.as_str())
+            || !host_matches
             || request.url().port_or_known_default() != Some(self.expected_port)
             || !request.url().username().is_empty()
             || request.url().password().is_some()
