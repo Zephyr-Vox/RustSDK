@@ -1,7 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::{error::Error as StdError, fmt, sync::Arc};
 
 use rustls::{
-    CertificateError, DigitallySignedStruct, Error as TlsError, SignatureScheme,
+    CertificateError, DigitallySignedStruct, Error as TlsError, OtherError, SignatureScheme,
     client::{
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
         verify_server_name,
@@ -16,6 +16,9 @@ use crate::errors::HttpError;
 use zephyrvox_wire::Fingerprint;
 
 /// The failure observed while rustls was validating one pinned connection.
+///
+/// Carried directly inside [`TlsError::Other`] so concurrent HTTP requests on a
+/// shared `reqwest::Client` never race over a single mutable failure slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TlsVerificationFailure {
     /// The peer certificate had a different SPKI fingerprint.
@@ -29,28 +32,72 @@ pub(crate) enum TlsVerificationFailure {
     InvalidCertificate,
 }
 
+impl fmt::Display for TlsVerificationFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PinMismatch { expected, actual } => write!(
+                formatter,
+                "TLS SPKI pin mismatch: expected {}, got {}",
+                expected.to_hex(),
+                actual.to_hex()
+            ),
+            Self::InvalidCertificate => write!(formatter, "TLS peer certificate is invalid"),
+        }
+    }
+}
+
+impl StdError for TlsVerificationFailure {}
+
+impl TlsVerificationFailure {
+    fn into_tls_error(self) -> TlsError {
+        TlsError::Other(OtherError(Arc::new(self)))
+    }
+}
+
+/// Walks an error chain (including `std::io::Error::get_ref()`) to recover a
+/// per-handshake pinned TLS failure.
+pub(crate) fn extract_tls_failure(error: &(dyn StdError + 'static)) -> Option<TlsVerificationFailure> {
+    let mut current: Option<&(dyn StdError + 'static)> = Some(error);
+    while let Some(err) = current {
+        if let Some(failure) = err.downcast_ref::<TlsVerificationFailure>() {
+            return Some(*failure);
+        }
+        if let Some(TlsError::Other(other)) = err.downcast_ref::<TlsError>() {
+            if let Some(failure) = other.0.downcast_ref::<TlsVerificationFailure>() {
+                return Some(*failure);
+            }
+        }
+        if let Some(other) = err.downcast_ref::<OtherError>() {
+            if let Some(failure) = other.0.downcast_ref::<TlsVerificationFailure>() {
+                return Some(*failure);
+            }
+        }
+        if let Some(io_err) = err.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io_err.get_ref()
+            && let Some(found) = extract_tls_failure(inner)
+        {
+            return Some(found);
+        }
+        current = err.source();
+    }
+    None
+}
+
 /// Builds a rustls client config that trusts only the pinned CommunityServer.
-pub(crate) fn pinned_client_config(
-    expected: Fingerprint,
-) -> Result<(rustls::ClientConfig, TlsFailureState), HttpError> {
+pub(crate) fn pinned_client_config(expected: Fingerprint) -> Result<rustls::ClientConfig, HttpError> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let failure = Arc::new(Mutex::new(None));
     let verifier = Arc::new(PinnedServerCertVerifier {
         expected,
         provider: Arc::clone(&provider),
-        failure: Arc::clone(&failure),
     });
     rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|error| HttpError::Transport(format!("invalid TLS configuration: {error}")))
         .map(|builder| {
-            (
-                builder
-                    .dangerous()
-                    .with_custom_certificate_verifier(verifier)
-                    .with_no_client_auth(),
-                failure,
-            )
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth()
         })
 }
 
@@ -61,18 +108,6 @@ pub(crate) fn pinned_client_config(
 struct PinnedServerCertVerifier {
     expected: Fingerprint,
     provider: Arc<CryptoProvider>,
-    failure: Arc<Mutex<Option<TlsVerificationFailure>>>,
-}
-
-type TlsFailureState = Arc<Mutex<Option<TlsVerificationFailure>>>;
-
-impl PinnedServerCertVerifier {
-    /// Records a validation failure for transport-level error classification.
-    fn record_failure(&self, failure: TlsVerificationFailure) {
-        if let Ok(mut recorded) = self.failure.lock() {
-            *recorded = Some(failure);
-        }
-    }
 }
 
 impl ServerCertVerifier for PinnedServerCertVerifier {
@@ -86,36 +121,31 @@ impl ServerCertVerifier for PinnedServerCertVerifier {
     ) -> Result<ServerCertVerified, TlsError> {
         let Some((spki_digest, not_before, not_after)) = parse_spki_and_validity(end_entity.as_ref())
         else {
-            self.record_failure(TlsVerificationFailure::InvalidCertificate);
-            return Err(TlsError::InvalidCertificate(CertificateError::BadEncoding));
+            return Err(TlsVerificationFailure::InvalidCertificate.into_tls_error());
         };
         let actual = Fingerprint::from_bytes(spki_digest);
         if !actual.ct_eq(&self.expected) {
-            self.record_failure(TlsVerificationFailure::PinMismatch {
+            return Err(TlsVerificationFailure::PinMismatch {
                 expected: self.expected,
                 actual,
-            });
-            return Err(TlsError::InvalidCertificate(
-                CertificateError::ApplicationVerificationFailure,
-            ));
+            }
+            .into_tls_error());
         }
 
-        let certificate = ParsedCertificate::try_from(end_entity).inspect_err(|_| {
-            self.record_failure(TlsVerificationFailure::InvalidCertificate);
-        })?;
-        verify_server_name(&certificate, server_name).inspect_err(|_| {
-            self.record_failure(TlsVerificationFailure::InvalidCertificate);
-        })?;
+        let certificate = ParsedCertificate::try_from(end_entity)
+            .map_err(|_| TlsVerificationFailure::InvalidCertificate.into_tls_error())?;
+        verify_server_name(&certificate, server_name)
+            .map_err(|_| TlsVerificationFailure::InvalidCertificate.into_tls_error())?;
 
         let now_secs = now.as_secs() as i64;
         if now_secs < not_before || now_secs > not_after {
-            self.record_failure(TlsVerificationFailure::InvalidCertificate);
-            return Err(TlsError::InvalidCertificate(CertificateError::Expired));
+            return Err(TlsVerificationFailure::InvalidCertificate.into_tls_error());
         }
 
         // The leaf SPKI is the explicit trust anchor (for both self-signed and
         // externally CA-signed certificates), and TLS 1.2/1.3 CertificateVerify
         // proves possession of the corresponding private key.
+        let _ = CertificateError::Expired;
         Ok(ServerCertVerified::assertion())
     }
 
@@ -309,11 +339,9 @@ mod tests {
         let leaf_der = STANDARD.decode(TEST_CA_SIGNED_LEAF_B64).unwrap();
         let ca_der = STANDARD.decode(TEST_CA_CERT_B64).unwrap();
         let expected = Fingerprint::parse_hex(TEST_LEAF_SPKI_HEX).unwrap();
-        let failure = Arc::new(Mutex::new(None));
         let verifier = PinnedServerCertVerifier {
             expected,
             provider: Arc::new(rustls::crypto::ring::default_provider()),
-            failure: Arc::clone(&failure),
         };
         let now = UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000));
         let server_name = ServerName::try_from("localhost").unwrap();
@@ -331,60 +359,58 @@ mod tests {
 
         // Wrong hostname must fail.
         let wrong_name = ServerName::try_from("wrong.example").unwrap();
-        assert!(
-            verifier
-                .verify_server_cert(
-                    &CertificateDer::from(leaf_der.clone()),
-                    &[],
-                    &wrong_name,
-                    &[],
-                    now,
-                )
-                .is_err()
-        );
+        let err = verifier
+            .verify_server_cert(
+                &CertificateDer::from(leaf_der.clone()),
+                &[],
+                &wrong_name,
+                &[],
+                now,
+            )
+            .unwrap_err();
         assert_eq!(
-            failure.lock().unwrap().take(),
+            extract_tls_failure(&err),
             Some(TlsVerificationFailure::InvalidCertificate)
         );
 
         // Expired timestamp must fail.
         let expired = UnixTime::since_unix_epoch(Duration::from_secs(2_500_000_000));
-        assert!(
-            verifier
-                .verify_server_cert(
-                    &CertificateDer::from(leaf_der.clone()),
-                    &[],
-                    &server_name,
-                    &[],
-                    expired,
-                )
-                .is_err()
-        );
+        let err = verifier
+            .verify_server_cert(
+                &CertificateDer::from(leaf_der.clone()),
+                &[],
+                &server_name,
+                &[],
+                expired,
+            )
+            .unwrap_err();
         assert_eq!(
-            failure.lock().unwrap().take(),
+            extract_tls_failure(&err),
             Some(TlsVerificationFailure::InvalidCertificate)
         );
 
-        // Wrong SPKI pin must report PinMismatch.
-        let wrong_failure = Arc::new(Mutex::new(None));
+        // Wrong SPKI pin must report PinMismatch through both direct TlsError
+        // and wrapped io::Error chains (as produced by hyper-rustls/reqwest).
         let wrong_verifier = PinnedServerCertVerifier {
             expected: Fingerprint::from_bytes([0_u8; 32]),
             provider: Arc::new(rustls::crypto::ring::default_provider()),
-            failure: Arc::clone(&wrong_failure),
         };
-        assert!(
-            wrong_verifier
-                .verify_server_cert(
-                    &CertificateDer::from(leaf_der),
-                    &[],
-                    &server_name,
-                    &[],
-                    now,
-                )
-                .is_err()
-        );
+        let err = wrong_verifier
+            .verify_server_cert(
+                &CertificateDer::from(leaf_der),
+                &[],
+                &server_name,
+                &[],
+                now,
+            )
+            .unwrap_err();
         assert!(matches!(
-            wrong_failure.lock().unwrap().take(),
+            extract_tls_failure(&err),
+            Some(TlsVerificationFailure::PinMismatch { .. })
+        ));
+        let wrapped = std::io::Error::new(std::io::ErrorKind::InvalidData, err);
+        assert!(matches!(
+            extract_tls_failure(&wrapped),
             Some(TlsVerificationFailure::PinMismatch { .. })
         ));
     }

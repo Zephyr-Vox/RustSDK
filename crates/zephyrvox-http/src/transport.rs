@@ -4,7 +4,7 @@ use crate::{
     BoxFuture,
     errors::HttpError,
     request::{HttpMethod, HttpRequest, HttpResponse},
-    tls_pin::{TlsVerificationFailure, pinned_client_config},
+    tls_pin::{TlsVerificationFailure, extract_tls_failure, pinned_client_config},
 };
 use zephyrvox_wire::ServerCard;
 
@@ -40,7 +40,6 @@ pub struct ReqwestTransport {
     expected_scheme: &'static str,
     expected_host: String,
     expected_port: u16,
-    pin_failure: Option<std::sync::Arc<std::sync::Mutex<Option<TlsVerificationFailure>>>>,
 }
 
 impl ReqwestTransport {
@@ -48,8 +47,8 @@ impl ReqwestTransport {
     ///
     /// `timeout` is passed to reqwest as the whole-request timeout.  Plain
     /// cards use ordinary HTTP.  TLS cards use the pinned rustls verifier and
-    /// therefore may connect to a self-signed CommunityServer certificate only
-    /// when its SPKI fingerprint matches the card.
+    /// therefore may connect to a self-signed or CA-signed CommunityServer
+    /// certificate only when its SPKI fingerprint matches the card.
     ///
     /// # Errors
     ///
@@ -58,13 +57,10 @@ impl ReqwestTransport {
         let mut builder = reqwest::Client::builder()
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none());
-        let pin_failure = if let Some(fingerprint) = card.fingerprint() {
-            let (config, failure) = pinned_client_config(fingerprint)?;
+        if let Some(fingerprint) = card.fingerprint() {
+            let config = pinned_client_config(fingerprint)?;
             builder = builder.use_preconfigured_tls(config);
-            Some(failure)
-        } else {
-            None
-        };
+        }
         let client = builder
             .build()
             .map_err(|error| HttpError::Transport(error.to_string()))?;
@@ -77,7 +73,6 @@ impl ReqwestTransport {
             },
             expected_host: card.host().to_owned(),
             expected_port: card.port(),
-            pin_failure,
         })
     }
 
@@ -134,13 +129,10 @@ impl ReqwestTransport {
         Ok(HttpResponse::new(status, headers, body))
     }
 
-    /// Maps a rustls validation failure to the public SDK error contract.
+    /// Maps a per-handshake rustls validation failure to the public SDK error
+    /// contract without any shared mutable failure slot across concurrent calls.
     fn map_transport_error(&self, error: reqwest::Error) -> HttpError {
-        let Some(failure) = &self.pin_failure else {
-            return HttpError::Transport(error.to_string());
-        };
-        let recorded = failure.lock().ok().and_then(|mut value| value.take());
-        match recorded {
+        match extract_tls_failure(&error) {
             Some(TlsVerificationFailure::PinMismatch { expected, actual }) => {
                 HttpError::TlsPinMismatch {
                     expected: expected.to_hex(),
