@@ -7,8 +7,8 @@ use bytes::Bytes;
 use serde::Serialize;
 
 use crate::{
-    ApiClient, ApiResponse, HttpError, HttpMethod, RequestOptions, UserDetail,
-    client::AuthRequirement, pagination::page_path,
+    ApiClient, ApiResponse, HttpError, HttpMethod, HttpRequest, RequestOptions, UserDetail,
+    client::AuthRequirement, pagination::page_path, response::decode_json,
 };
 use zephyrvox_types::{Snowflake, User};
 
@@ -69,6 +69,15 @@ impl fmt::Debug for ChangePasswordRequest {
 pub struct AvatarUploadResponse {
     /// Stored avatar object name, without the public `/avatar/` prefix.
     pub avatar: String,
+}
+
+/// Raw avatar object bytes fetched from the public `GET /avatar/:file` route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AvatarData {
+    /// Encoded image bytes returned by the server.
+    pub bytes: Bytes,
+    /// Content-Type header returned by the server, if present.
+    pub content_type: Option<String>,
 }
 
 /// Typed accessor for user administration and self-service profile endpoints.
@@ -260,6 +269,44 @@ impl UserApi<'_> {
         self.client
             .send_no_content(request, AuthRequirement::AccessToken { retry_once: true })
             .await
+    }
+
+    /// Downloads a public avatar from `GET /avatar/:file` using the pinned
+    /// server-card transport.
+    ///
+    /// `file` must be a single object filename (without `/avatar/` or path
+    /// separators). Non-2xx responses are decoded through the server's standard
+    /// error envelope when present.
+    pub async fn get_avatar(&self, file: &str) -> Result<AvatarData, HttpError> {
+        if file.is_empty()
+            || file == "."
+            || file == ".."
+            || file.contains('/')
+            || file.contains('\\')
+            || file.chars().any(char::is_control)
+        {
+            return Err(HttpError::InvalidUrl(
+                "avatar object name must be a single valid path segment".to_owned(),
+            ));
+        }
+        let path = format!("avatar/{file}");
+        let url = self.client.root_endpoint(&path)?;
+        let request = HttpRequest::new(HttpMethod::Get, url);
+        let endpoint = request.url().path().to_owned();
+        let response = self.client.send_raw(request, AuthRequirement::None).await?;
+        let status = response.status();
+        if (200..300).contains(&status) {
+            let content_type = response.header("content-type").map(str::to_owned);
+            return Ok(AvatarData {
+                bytes: response.body().clone(),
+                content_type,
+            });
+        }
+        match decode_json::<serde_json::Value>(response, &endpoint) {
+            Ok(_) => Err(HttpError::HttpStatus { status, endpoint }),
+            Err(HttpError::Json(_)) => Err(HttpError::HttpStatus { status, endpoint }),
+            Err(error) => Err(error),
+        }
     }
 
     async fn no_body_action(

@@ -39,3 +39,38 @@ async fn repro_p0_5_ipv6_http_transport_accepts_card_authority() {
     assert_eq!(metadata.protocol_version, 1);
     server.await.unwrap();
 }
+
+/// P3-22: Public avatar download GET /avatar/:file (mounted outside /api/v0/).
+#[tokio::test]
+async fn verify_p3_22_public_avatar_download_outside_api_v0() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut req = [0_u8; 4096];
+        let n = socket.read(&mut req).await.unwrap();
+        let req_text = String::from_utf8_lossy(&req[..n]);
+        assert!(
+            req_text.starts_with("GET /avatar/abc.jpg HTTP/1.1"),
+            "unexpected request line: {req_text}"
+        );
+        let body = b"\xff\xd8\xff\xe0jpeg-bytes";
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket.write_all(body).await.unwrap();
+    });
+
+    let card = ServerCard::new("127.0.0.1", port, TransportScheme::Plain, None, None).unwrap();
+    let client = ApiClient::new(card, Duration::from_secs(5)).unwrap();
+    let avatar = client.users().get_avatar("abc.jpg").await.unwrap();
+    assert_eq!(avatar.content_type.as_deref(), Some("image/jpeg"));
+    assert_eq!(avatar.bytes.as_ref(), b"\xff\xd8\xff\xe0jpeg-bytes");
+    assert!(matches!(
+        client.users().get_avatar("../secret").await,
+        Err(HttpError::InvalidUrl(_))
+    ));
+    server.await.unwrap();
+}

@@ -32,7 +32,8 @@ pub use voice::VoiceSession;
 
 pub use zephyrvox_http::{
     AccessToken as HttpAccessToken, ActivateRequest, AdminApi, AdminMetrics, ApiClient,
-    ApiResponse, AuthApi, AuthStatus, AvatarUploadResponse, ChangePasswordRequest, ChannelApi,
+    ApiResponse, AuthApi, AuthStatus, AvatarData, AvatarUploadResponse, ChangePasswordRequest,
+    ChannelApi,
     CreateBindingRequest, CreateChannelRequest, CreateGroupRequest, CreateInviteRequest,
     CreateInviteResponse, CreateMuteRequest, CreateRoleRequest, CredentialStore,
     CredentialStoreError, GroupApi, HttpError, HttpMethod, HttpRequest, HttpResponse,

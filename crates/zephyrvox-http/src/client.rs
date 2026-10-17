@@ -34,6 +34,7 @@ pub(crate) enum AuthRequirement {
 #[derive(Clone)]
 pub struct ApiClient {
     card: ServerCard,
+    origin_url: Url,
     base_url: Url,
     transport: Arc<dyn HttpTransport>,
     credential_store: Arc<dyn CredentialStore>,
@@ -78,9 +79,13 @@ impl ApiClient {
         transport: Arc<dyn HttpTransport>,
         credential_store: Arc<dyn CredentialStore>,
     ) -> Result<Self, HttpError> {
-        let base_url = control_base_url(&card)?;
+        let origin_url = origin_base_url(&card)?;
+        let base_url = origin_url
+            .join("api/v0/")
+            .map_err(|error| HttpError::InvalidUrl(error.to_string()))?;
         Ok(Self {
             card,
+            origin_url,
             base_url,
             transport,
             credential_store,
@@ -184,6 +189,20 @@ impl ApiClient {
             .map_err(|error| HttpError::InvalidUrl(error.to_string()))
     }
 
+    pub(crate) fn root_endpoint(&self, path: &str) -> Result<Url, HttpError> {
+        self.origin_url
+            .join(path.trim_start_matches('/'))
+            .map_err(|error| HttpError::InvalidUrl(error.to_string()))
+    }
+
+    pub(crate) async fn send_raw(
+        &self,
+        request: HttpRequest,
+        auth: AuthRequirement,
+    ) -> Result<crate::request::HttpResponse, HttpError> {
+        self.send_request(request, auth).await
+    }
+
     pub(crate) fn empty_request(
         &self,
         method: HttpMethod,
@@ -276,7 +295,7 @@ impl ApiClient {
     }
 }
 
-fn control_base_url(card: &ServerCard) -> Result<Url, HttpError> {
+fn origin_base_url(card: &ServerCard) -> Result<Url, HttpError> {
     let scheme = if card.scheme().is_tls() {
         "https"
     } else {
@@ -287,6 +306,6 @@ fn control_base_url(card: &ServerCard) -> Result<Url, HttpError> {
     } else {
         card.host().to_owned()
     };
-    Url::parse(&format!("{scheme}://{host}:{}/api/v0/", card.port()))
+    Url::parse(&format!("{scheme}://{host}:{}/", card.port()))
         .map_err(|error| HttpError::InvalidUrl(error.to_string()))
 }

@@ -59,5 +59,6 @@ pub use request::{HttpMethod, HttpRequest, HttpResponse, RequestOptions};
 pub use response::{ApiResponse, ResponseHeaders};
 pub use transport::{HttpTransport, ReqwestTransport};
 pub use users::{
-    AvatarUploadResponse, ChangePasswordRequest, ResetPasswordRequest, UpdateUserRequest, UserApi,
+    AvatarData, AvatarUploadResponse, ChangePasswordRequest, ResetPasswordRequest,
+    UpdateUserRequest, UserApi,
 };
