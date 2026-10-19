@@ -151,8 +151,17 @@ fn url_matches_card(url: &Url, card: &ServerCard) -> bool {
         TransportScheme::Plain => "ws",
         TransportScheme::Tls => "wss",
     };
+    let host_matches = match url.host_str() {
+        Some(host) if card.host().contains(':') => {
+            host.strip_prefix('[')
+                .and_then(|inner| inner.strip_suffix(']'))
+                == Some(card.host())
+        }
+        Some(host) => host == card.host(),
+        None => false,
+    };
     url.scheme() == expected_scheme
-        && url.host_str() == Some(card.host())
+        && host_matches
         && url.port_or_known_default() == Some(card.port())
         && url.path() == "/api/v0/ws"
         && url.query().is_none()
