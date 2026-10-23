@@ -2,7 +2,9 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
-use zephyrvox_realtime::{RealtimeError, TokioTungsteniteConnector, WebSocketConnector};
+use zephyrvox_realtime::{
+    RealtimeConfig, RealtimeError, TokioTungsteniteConnector, WebSocketConnector,
+};
 use zephyrvox_wire::{ServerCard, TransportScheme};
 
 /// P0-5 (WS): IPv6 ServerCard host "::1" produces url.host_str() == Some("[::1]"),
@@ -38,4 +40,18 @@ async fn repro_p0_5_ipv6_websocket_connector_accepts_card_authority() {
         "IPv6 WS connect failed before reaching server: {err:?}"
     );
     server.await.unwrap();
+}
+
+/// P2-14: Server hard caps response lane at MaxWebSocketResponseItems = 16.
+#[test]
+fn repro_p2_14_pending_command_limit_matches_server_cap() {
+    let default_limit = RealtimeConfig::new().maximum_pending_commands();
+    assert!(
+        default_limit <= 16,
+        "default maximum_pending_commands ({default_limit}) exceeds CommunityServer limit of 16"
+    );
+    assert!(
+        RealtimeConfig::new().with_maximum_pending_commands(17).is_err(),
+        "configuring >16 pending commands exceeds server cap and triggers 4000/4006 disconnect"
+    );
 }

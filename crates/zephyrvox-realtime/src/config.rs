@@ -145,7 +145,7 @@ impl RealtimeConfig {
         Self {
             reconnect: ReconnectPolicy::default_policy(),
             command_timeout: Duration::from_secs(10),
-            maximum_pending_commands: 64,
+            maximum_pending_commands: 16,
             maximum_frame_bytes: 256 * 1024,
         }
     }
@@ -180,9 +180,9 @@ impl RealtimeConfig {
         mut self,
         maximum: usize,
     ) -> Result<Self, crate::RealtimeError> {
-        if maximum == 0 || maximum > 256 {
+        if maximum == 0 || maximum > 16 {
             return Err(crate::RealtimeError::Configuration(
-                "pending command limit must be between 1 and 256".to_owned(),
+                "pending command limit must be between 1 and 16".to_owned(),
             ));
         }
         self.maximum_pending_commands = maximum;
