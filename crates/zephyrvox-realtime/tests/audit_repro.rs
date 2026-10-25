@@ -1,11 +1,17 @@
+mod support;
+
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
 use zephyrvox_realtime::{
-    RealtimeConfig, RealtimeError, TokioTungsteniteConnector, WebSocketConnector,
+    RealtimeConfig, RealtimeError, SyncComplete, SyncMachine, TokioTungsteniteConnector,
+    WebSocketConnector,
 };
+use zephyrvox_types::Cursor;
 use zephyrvox_wire::{ServerCard, TransportScheme};
+
+use support::{control_id, empty_client_state, state_event};
 
 /// P0-5 (WS): IPv6 ServerCard host "::1" produces url.host_str() == Some("[::1]"),
 /// which TokioTungsteniteConnector::url_matches_card rejects as authority mismatch.
@@ -53,5 +59,31 @@ fn repro_p2_14_pending_command_limit_matches_server_cap() {
     assert!(
         RealtimeConfig::new().with_maximum_pending_commands(17).is_err(),
         "configuring >16 pending commands exceeds server cap and triggers 4000/4006 disconnect"
+    );
+}
+
+/// P2-19: SyncMachine::accept_complete must not overwrite cursor with an older
+/// complete.cursor when live events were queued during Syncing.
+#[test]
+fn repro_p2_19_accept_complete_does_not_regress_cursor() {
+    let mut machine = SyncMachine::new(&empty_client_state());
+    machine.begin_connecting().unwrap();
+    machine.accept_ready(control_id()).unwrap();
+    machine.begin_sync().unwrap();
+
+    let live = state_event(2, "server.updated", serde_json::json!({}));
+    assert!(machine.accept_live_event(live).unwrap().is_none());
+    assert_eq!(machine.cursor().as_str(), "cursor-2");
+
+    let released = machine
+        .accept_complete(&SyncComplete {
+            cursor: Cursor::new("cursor-1").unwrap(),
+        })
+        .unwrap();
+    assert_eq!(released.len(), 1);
+    assert_eq!(
+        machine.cursor().as_str(),
+        "cursor-2",
+        "accept_complete regressed cursor to older complete.cursor"
     );
 }

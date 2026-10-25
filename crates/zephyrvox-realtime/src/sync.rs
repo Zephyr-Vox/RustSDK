@@ -227,7 +227,9 @@ impl SyncMachine {
                 self.phase
             )));
         }
-        self.cursor = complete.cursor.clone();
+        if self.queued_live.is_empty() {
+            self.cursor = complete.cursor.clone();
+        }
         self.phase = SyncPhase::Live;
         self.queued_live_bytes = 0;
         Ok(std::mem::take(&mut self.queued_live))
