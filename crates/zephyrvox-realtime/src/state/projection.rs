@@ -116,6 +116,13 @@ pub(super) fn apply_known_event(
         }
         "user.created" | "user.updated" | "presence.updated" => {
             let user = payload::<UserEnvelope>(event)?;
+            if user.user.user_id == state.self_user.user.id {
+                state.self_user.presence = user.user.presence.clone();
+                if event.event_type != "presence.updated" {
+                    state.self_user.user.nickname = user.user.nickname.clone();
+                    state.self_user.user.avatar = user.user.avatar.clone();
+                }
+            }
             upsert_user(&mut state.users, user.user);
         }
         "user.deleted" => {

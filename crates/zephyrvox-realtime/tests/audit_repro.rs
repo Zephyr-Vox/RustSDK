@@ -5,13 +5,13 @@ use tokio::{
     net::TcpListener,
 };
 use zephyrvox_realtime::{
-    RealtimeConfig, RealtimeError, SyncComplete, SyncMachine, TokioTungsteniteConnector,
-    WebSocketConnector,
+    RealtimeConfig, RealtimeError, StateStore, SyncComplete, SyncMachine,
+    TokioTungsteniteConnector, WebSocketConnector,
 };
-use zephyrvox_types::Cursor;
+use zephyrvox_types::{Cursor, Presence, Snowflake, UserPresence};
 use zephyrvox_wire::{ServerCard, TransportScheme};
 
-use support::{control_id, empty_client_state, state_event};
+use support::{control_id, empty_client_state, snapshot, state_event};
 
 /// P0-5 (WS): IPv6 ServerCard host "::1" produces url.host_str() == Some("[::1]"),
 /// which TokioTungsteniteConnector::url_matches_card rejects as authority mismatch.
@@ -86,4 +86,36 @@ fn repro_p2_19_accept_complete_does_not_regress_cursor() {
         "cursor-2",
         "accept_complete regressed cursor to older complete.cursor"
     );
+}
+
+/// P2-11: CommunityServer emits presence.updated (not self.updated) when the
+/// user goes online or calls presence.set. state.self_user.presence must update.
+#[tokio::test]
+async fn repro_p2_11_presence_updated_updates_self_user_presence() {
+    let mut snap = snapshot();
+    snap.state.self_state.presence = Presence {
+        status: "offline".to_owned(),
+        activity: None,
+    };
+    let store = StateStore::from_snapshot(snap);
+
+    let event = state_event(
+        1,
+        "presence.updated",
+        serde_json::json!({
+            "user": UserPresence {
+                user_id: Snowflake::new(1).unwrap(),
+                nickname: "Owner".to_owned(),
+                avatar: None,
+                presence: Presence {
+                    status: "dnd".to_owned(),
+                    activity: None,
+                },
+            }
+        }),
+    );
+    store.apply_event(event).await.unwrap();
+
+    let state = store.snapshot().await;
+    assert_eq!(state.self_user.presence.status, "dnd");
 }
