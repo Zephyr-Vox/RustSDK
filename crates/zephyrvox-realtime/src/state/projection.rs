@@ -1,9 +1,10 @@
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::StateApplyError;
 use zephyrvox_types::{
-    Channel, ClientState, Group, Role, SelfUserState, StateEvent, UserPresence, VoiceAuthority,
-    VoiceMembership,
+    Channel, ClientState, EventScope, Group, Role, SelfUserState, Snowflake, StateEvent,
+    UserPresence, VoiceAuthority, VoiceMembership,
 };
 
 /// Checks envelope, cursor, scope, GEID ordering, and the closed event table
@@ -155,8 +156,25 @@ pub(super) fn apply_known_event(
         | "moderation.mute.updated"
         | "moderation.mute.removed"
         | "server.updated" => {}
-        event_type if is_visibility_state_event(event_type) => {
-            return Err(StateApplyError::SnapshotRequired(event_type.to_owned()));
+        "visibility.tombstone" | "visibility.revoked" => {
+            let scope = payload::<VisibilityScopeEnvelope>(event)?.scope;
+            revoke_visibility_scope(state, &scope)?;
+        }
+        "visibility.grant.begin" | "visibility.granted" => {
+            let _ = payload::<VisibilityScopeEnvelope>(event)?;
+        }
+        "visibility.fragment" => {
+            let fragment = payload::<VisibilityFragmentEnvelope>(event)?;
+            if fragment.part_count == 0 || fragment.part_index >= fragment.part_count {
+                return Err(StateApplyError::InvalidPayload {
+                    event_type: event.event_type.clone(),
+                    message: "invalid visibility fragment part bounds".to_owned(),
+                });
+            }
+            apply_visibility_fragment(state, &fragment, &event.event_type)?;
+        }
+        "visibility.transition.complete" => {
+            let _ = payload::<VisibilityTransitionComplete>(event)?;
         }
         event_type => return Err(StateApplyError::UnknownEvent(event_type.to_owned())),
     }
@@ -260,6 +278,139 @@ struct AuthorityEnvelope {
     authority: Option<VoiceAuthority>,
 }
 
+#[derive(Debug, Deserialize)]
+struct VisibilityScopeEnvelope {
+    scope: EventScope,
+}
+
+#[derive(Debug, Deserialize)]
+struct VisibilityFragmentEnvelope {
+    #[allow(dead_code)]
+    fragment_id: String,
+    scope: EventScope,
+    part_index: usize,
+    part_count: usize,
+    data: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct VisibilityGroupFragmentData {
+    group: Group,
+    #[serde(default)]
+    #[allow(dead_code)]
+    visible_child_ids: Vec<Snowflake>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VisibilityChannelFragmentData {
+    #[serde(default)]
+    parent_shell: Option<Group>,
+    channel: Channel,
+    #[serde(default)]
+    members: Vec<VoiceMembership>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VisibilityTransitionComplete {
+    #[allow(dead_code)]
+    changed_scope_ids_digest: String,
+}
+
+/// Removes a revoked group or channel scope (and its dependent entities) from
+/// the local projection.
+fn revoke_visibility_scope(
+    state: &mut ClientState,
+    scope: &EventScope,
+) -> Result<(), StateApplyError> {
+    match (scope.kind.as_str(), scope.id) {
+        ("group", Some(group_id)) => {
+            state.groups.retain(|group| group.id != group_id);
+            let removed_channels: Vec<Snowflake> = state
+                .channels
+                .iter()
+                .filter(|channel| channel.group_id == Some(group_id))
+                .map(|channel| channel.id)
+                .collect();
+            state
+                .channels
+                .retain(|channel| channel.group_id != Some(group_id));
+            state
+                .voice_memberships
+                .retain(|membership| !removed_channels.contains(&membership.channel_id));
+            if state
+                .self_user
+                .voice_authority
+                .as_ref()
+                .is_some_and(|authority| removed_channels.contains(&authority.channel_id))
+            {
+                state.self_user.voice_authority = None;
+            }
+            Ok(())
+        }
+        ("channel", Some(channel_id)) => {
+            state.channels.retain(|channel| channel.id != channel_id);
+            state
+                .voice_memberships
+                .retain(|membership| membership.channel_id != channel_id);
+            if state
+                .self_user
+                .voice_authority
+                .as_ref()
+                .is_some_and(|authority| authority.channel_id == channel_id)
+            {
+                state.self_user.voice_authority = None;
+            }
+            Ok(())
+        }
+        _ => Err(StateApplyError::InvalidEnvelope(
+            "visibility revoke must specify a group or channel scope with id".to_owned(),
+        )),
+    }
+}
+
+/// Applies one replace-style group or channel visibility fragment.
+fn apply_visibility_fragment(
+    state: &mut ClientState,
+    fragment: &VisibilityFragmentEnvelope,
+    event_type: &str,
+) -> Result<(), StateApplyError> {
+    match fragment.scope.kind.as_str() {
+        "group" => {
+            let data: VisibilityGroupFragmentData = serde_json::from_value(fragment.data.clone())
+                .map_err(|error| StateApplyError::InvalidPayload {
+                    event_type: event_type.to_owned(),
+                    message: error.to_string(),
+                })?;
+            upsert_by_id(&mut state.groups, data.group, |group| group.id);
+            Ok(())
+        }
+        "channel" => {
+            let data: VisibilityChannelFragmentData =
+                serde_json::from_value(fragment.data.clone()).map_err(|error| {
+                    StateApplyError::InvalidPayload {
+                        event_type: event_type.to_owned(),
+                        message: error.to_string(),
+                    }
+                })?;
+            if let Some(parent) = data.parent_shell {
+                upsert_by_id(&mut state.groups, parent, |group| group.id);
+            }
+            let channel_id = data.channel.id;
+            upsert_by_id(&mut state.channels, data.channel, |channel| channel.id);
+            state
+                .voice_memberships
+                .retain(|membership| membership.channel_id != channel_id);
+            for member in data.members {
+                upsert_membership(&mut state.voice_memberships, member);
+            }
+            Ok(())
+        }
+        _ => Err(StateApplyError::InvalidEnvelope(
+            "visibility fragment must specify a group or channel scope".to_owned(),
+        )),
+    }
+}
+
 /// Returns whether the SDK has an explicit projection rule for an event.
 ///
 /// This list is intentionally closed. A new replayable state event must be
@@ -349,9 +500,4 @@ fn is_visibility_scope_event(event_type: &str) -> bool {
             | "visibility.revoked"
             | "visibility.tombstone"
     )
-}
-
-/// Returns whether the event must be completed from a fresh snapshot.
-fn is_visibility_state_event(event_type: &str) -> bool {
-    is_visibility_scope_event(event_type) || event_type == "visibility.transition.complete"
 }

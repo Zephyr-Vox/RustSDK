@@ -56,18 +56,91 @@ async fn unknown_or_backwards_events_do_not_mutate_the_projection() {
 }
 
 #[tokio::test]
-async fn visibility_transitions_require_a_snapshot_before_publication() {
+async fn visibility_transitions_apply_grant_and_revoke_incrementally() {
     let store = StateStore::from_snapshot(snapshot());
-    let mut event = state_event(1, "visibility.grant.begin", serde_json::json!({}));
-    event.scope = zephyrvox_types::EventScope {
+    let group = sample_group();
+    let channel = sample_channel();
+
+    let mut begin = state_event(
+        1,
+        "visibility.grant.begin",
+        serde_json::json!({"scope": {"type": "group", "id": "10"}}),
+    );
+    begin.scope = zephyrvox_types::EventScope {
         kind: "group".to_owned(),
-        id: Some(zephyrvox_types::Snowflake::new(10).unwrap()),
+        id: Some(group.id),
     };
-    assert!(matches!(
-        store.apply_event(event).await,
-        Err(StateApplyError::SnapshotRequired(event_type)) if event_type == "visibility.grant.begin"
-    ));
-    assert_eq!(store.snapshot().await.geid.get(), 0);
+    store.apply_event(begin).await.unwrap();
+
+    let mut group_frag = state_event(
+        2,
+        "visibility.fragment",
+        serde_json::json!({
+            "fragment_id": "1-2-group:10",
+            "scope": {"type": "group", "id": "10"},
+            "part_index": 0,
+            "part_count": 1,
+            "data": {
+                "group": group,
+                "visible_child_ids": ["11"]
+            }
+        }),
+    );
+    group_frag.scope = zephyrvox_types::EventScope {
+        kind: "group".to_owned(),
+        id: Some(group.id),
+    };
+    store.apply_event(group_frag).await.unwrap();
+
+    let mut channel_frag = state_event(
+        3,
+        "visibility.fragment",
+        serde_json::json!({
+            "fragment_id": "1-2-channel:11",
+            "scope": {"type": "channel", "id": "11"},
+            "part_index": 0,
+            "part_count": 1,
+            "data": {
+                "parent_shell": group,
+                "channel": channel,
+                "members": [{"user_id": "2", "channel_id": "11", "joined_at": 1700000000000_i64}]
+            }
+        }),
+    );
+    channel_frag.scope = zephyrvox_types::EventScope {
+        kind: "channel".to_owned(),
+        id: Some(channel.id),
+    };
+    store.apply_event(channel_frag).await.unwrap();
+
+    let complete = state_event(
+        4,
+        "visibility.transition.complete",
+        serde_json::json!({"changed_scope_ids_digest": "deadbeef"}),
+    );
+    store.apply_event(complete).await.unwrap();
+
+    let granted_state = store.snapshot().await;
+    assert_eq!(granted_state.geid.get(), 4);
+    assert_eq!(granted_state.groups, vec![group.clone()]);
+    assert_eq!(granted_state.channels, vec![channel.clone()]);
+    assert_eq!(granted_state.voice_memberships.len(), 1);
+
+    let mut tombstone = state_event(
+        5,
+        "visibility.tombstone",
+        serde_json::json!({"scope": {"type": "group", "id": "10"}}),
+    );
+    tombstone.scope = zephyrvox_types::EventScope {
+        kind: "group".to_owned(),
+        id: Some(group.id),
+    };
+    store.apply_event(tombstone).await.unwrap();
+
+    let revoked_state = store.snapshot().await;
+    assert!(revoked_state.groups.is_empty());
+    assert!(revoked_state.channels.is_empty());
+    assert!(revoked_state.voice_memberships.is_empty());
 }
 
 #[tokio::test]
