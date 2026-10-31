@@ -12,6 +12,11 @@ use crate::{
     frame::{ServerFrame, encode_sync_hello, parse_server_frame},
 };
 
+struct SocketRuntime {
+    machine: SyncMachine,
+    server_live: bool,
+}
+
 /// Runs one authenticated socket generation until shutdown, EOF, or a
 /// terminal protocol failure. All sends and receives for that generation stay
 /// on this task.
@@ -19,8 +24,11 @@ pub(super) async fn run(
     inner: Arc<ConnectionInner>,
     mut session: Box<dyn crate::WebSocketSession>,
 ) -> Result<(), RealtimeError> {
-    let mut machine = SyncMachine::new(&*inner.state.snapshot().await);
-    machine.begin_connecting()?;
+    let mut runtime = SocketRuntime {
+        machine: SyncMachine::new(&*inner.state.snapshot().await),
+        server_live: false,
+    };
+    runtime.machine.begin_connecting()?;
     let mut stop_rx = inner.stop_tx.subscribe();
     if is_stopped(&inner) {
         close_session(&mut *session).await;
@@ -45,7 +53,7 @@ pub(super) async fn run(
             "connection.ready must be the first server frame".to_owned(),
         ));
     };
-    machine.accept_ready(ready.control_connection_id)?;
+    runtime.machine.accept_ready(ready.control_connection_id)?;
     if let Ok(mut control_id) = inner.control_id.write() {
         *control_id = Some(ready.control_connection_id);
     }
@@ -60,7 +68,7 @@ pub(super) async fn run(
         access_expires_at: ready.access_expires_at,
     });
 
-    let cursor = machine.begin_sync()?;
+    let cursor = runtime.machine.begin_sync()?;
     let hello = encode_sync_hello(&cursor)?;
     tokio::select! {
         result = session.send_text(hello) => result?,
@@ -107,7 +115,7 @@ pub(super) async fn run(
                     return Err(RealtimeError::Transport("WebSocket peer closed".to_owned()));
                 };
                 let processed = tokio::select! {
-                    result = process_message(&inner, &mut machine, &mut *session, incoming) => result?,
+                    result = process_message(&inner, &mut runtime, &mut *session, incoming) => result?,
                     changed = stop_rx.changed() => {
                         if changed.is_ok() && is_stopped(&inner) {
                             close_session(&mut *session).await;
@@ -128,7 +136,7 @@ pub(super) async fn run(
 /// should stop normally.
 async fn process_message(
     inner: &Arc<ConnectionInner>,
-    machine: &mut SyncMachine,
+    runtime: &mut SocketRuntime,
     session: &mut dyn crate::WebSocketSession,
     message: WebSocketMessage,
 ) -> Result<bool, RealtimeError> {
@@ -145,7 +153,7 @@ async fn process_message(
                     "inbound WebSocket frame exceeds configured limit".to_owned(),
                 ));
             }
-            process_frame(inner, machine, session, parse_server_frame(&payload)?).await?;
+            process_frame(inner, runtime, session, parse_server_frame(&payload)?).await?;
         }
     }
     Ok(false)
@@ -154,7 +162,7 @@ async fn process_message(
 /// Applies one parsed protocol frame to synchronization and command state.
 async fn process_frame(
     inner: &Arc<ConnectionInner>,
-    machine: &mut SyncMachine,
+    runtime: &mut SocketRuntime,
     session: &mut dyn crate::WebSocketSession,
     frame: ServerFrame,
 ) -> Result<(), RealtimeError> {
@@ -163,24 +171,28 @@ async fn process_frame(
             "duplicate connection.ready".to_owned(),
         )),
         ServerFrame::SyncReplay(replay) => {
-            if let Err(error) = machine.accept_replay(&replay) {
-                return recover_sync_error(inner, machine, session, error).await;
+            // Receiving sync.replay proves CommunityServer's OnHello succeeded
+            // and transitioned the server socket into syncPhaseLive.
+            runtime.server_live = true;
+            if let Err(error) = runtime.machine.accept_replay(&replay) {
+                return recover_sync_error(inner, runtime, session, error).await;
             }
             for event in replay.events {
-                if !apply_or_resync(inner, machine, session, event).await? {
+                if !apply_or_resync(inner, runtime, session, event).await? {
                     break;
                 }
             }
             Ok(())
         }
         ServerFrame::SyncComplete(complete) => {
-            let queued = match machine.accept_complete(&complete) {
+            runtime.server_live = true;
+            let queued = match runtime.machine.accept_complete(&complete) {
                 Ok(queued) => queued,
-                Err(error) => return recover_sync_error(inner, machine, session, error).await,
+                Err(error) => return recover_sync_error(inner, runtime, session, error).await,
             };
             inner.state.update_cursor(complete.cursor).await;
             for event in queued {
-                if !apply_or_resync(inner, machine, session, event).await? {
+                if !apply_or_resync(inner, runtime, session, event).await? {
                     return Ok(());
                 }
             }
@@ -191,18 +203,22 @@ async fn process_frame(
             Ok(())
         }
         ServerFrame::SyncRequired(required) => {
+            // The server explicitly asked for a snapshot while its own state
+            // machine is in syncPhaseResyncRequired, so sending a fresh
+            // sync.hello on this socket is legal.
+            runtime.server_live = false;
             let _ = inner.event_tx.send(ClientEvent::SyncRequired {
                 reason: required.reason.clone(),
             });
-            replace_snapshot_and_hello(inner, machine, session, required.reason).await
+            replace_snapshot_and_hello(inner, &mut runtime.machine, session, required.reason).await
         }
         ServerFrame::StateEvent(event) => {
-            let event = match machine.accept_live_event(event) {
+            let event = match runtime.machine.accept_live_event(event) {
                 Ok(event) => event,
-                Err(error) => return recover_sync_error(inner, machine, session, error).await,
+                Err(error) => return recover_sync_error(inner, runtime, session, error).await,
             };
             if let Some(event) = event {
-                let _ = apply_or_resync(inner, machine, session, event).await?;
+                let _ = apply_or_resync(inner, runtime, session, event).await?;
             }
             Ok(())
         }
@@ -228,7 +244,7 @@ async fn process_frame(
             let _ = inner.event_tx.send(ClientEvent::SyncRequired {
                 reason: reason.clone(),
             });
-            replace_snapshot_and_hello(inner, machine, session, reason).await
+            resync_from_snapshot(inner, runtime, session, reason).await
         }
         ServerFrame::Unknown(frame) => {
             let _ = inner.event_tx.send(ClientEvent::Unknown(frame));
@@ -242,7 +258,7 @@ async fn process_frame(
 /// them on the same snapshot could hide a broken server state machine.
 async fn recover_sync_error(
     inner: &Arc<ConnectionInner>,
-    machine: &mut SyncMachine,
+    runtime: &mut SocketRuntime,
     session: &mut dyn crate::WebSocketSession,
     error: SyncError,
 ) -> Result<(), RealtimeError> {
@@ -261,14 +277,14 @@ async fn recover_sync_error(
     let _ = inner.event_tx.send(ClientEvent::SyncRequired {
         reason: reason.clone(),
     });
-    replace_snapshot_and_hello(inner, machine, session, reason).await
+    resync_from_snapshot(inner, runtime, session, reason).await
 }
 
 /// Applies one event and falls back to an HTTP snapshot when projection
 /// validation discovers an unknown or malformed state evolution.
 async fn apply_or_resync(
     inner: &Arc<ConnectionInner>,
-    machine: &mut SyncMachine,
+    runtime: &mut SocketRuntime,
     session: &mut dyn crate::WebSocketSession,
     event: zephyrvox_types::StateEvent,
 ) -> Result<bool, RealtimeError> {
@@ -289,14 +305,42 @@ async fn apply_or_resync(
             let _ = inner.event_tx.send(ClientEvent::SyncRequired {
                 reason: reason.clone(),
             });
-            replace_snapshot_and_hello(inner, machine, session, reason).await?;
+            resync_from_snapshot(inner, runtime, session, reason).await?;
             Ok(false)
         }
     }
 }
 
+/// Performs a snapshot resync safely with respect to CommunityServer's socket
+/// state machine.
+///
+/// Once the server has transitioned to `syncPhaseLive`, sending another
+/// `sync.hello` on the same WebSocket is illegal and triggers close code 4004.
+/// In that state we install the fresh HTTP snapshot locally, close this
+/// socket, and return a reconnectable transport error so the coordinator opens
+/// a clean WebSocket generation at the new snapshot cursor.
+async fn resync_from_snapshot(
+    inner: &Arc<ConnectionInner>,
+    runtime: &mut SocketRuntime,
+    session: &mut dyn crate::WebSocketSession,
+    reason: String,
+) -> Result<(), RealtimeError> {
+    if runtime.server_live {
+        set_status(inner, ConnectionStatus::Syncing);
+        let snapshot = inner.provider.snapshot().await?;
+        if let Some(authority) = inner.state.replace_snapshot(snapshot).await {
+            let _ = inner.event_tx.send(ClientEvent::VoiceLost { authority });
+        }
+        close_session(session).await;
+        return Err(RealtimeError::Transport(format!(
+            "state resync requires a new WebSocket session: {reason}"
+        )));
+    }
+    replace_snapshot_and_hello(inner, &mut runtime.machine, session, reason).await
+}
+
 /// Installs a fresh provider snapshot and starts a new hello on the same
-/// authenticated socket.
+/// authenticated socket (valid only before the server enters `syncPhaseLive`).
 async fn replace_snapshot_and_hello(
     inner: &Arc<ConnectionInner>,
     machine: &mut SyncMachine,

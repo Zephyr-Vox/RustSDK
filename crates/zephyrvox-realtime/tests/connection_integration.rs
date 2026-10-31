@@ -24,16 +24,38 @@ async fn connection_performs_snapshot_handoff_and_correlates_commands() {
         ))
         .await
         .unwrap();
+    let (resync_incoming_tx, resync_incoming_rx) = mpsc::channel(16);
+    let (resync_outgoing_tx, mut resync_outgoing_rx) = mpsc::channel(16);
+    resync_incoming_tx
+        .send(WebSocketMessage::Text(
+            r#"{"type":"connection.ready","data":{"control_connection_id":"00000000000000000000000000000022","access_expires_at":4102444800000}}"#.to_owned(),
+        ))
+        .await
+        .unwrap();
     let connector = Arc::new(FakeConnector {
-        sessions: Arc::new(Mutex::new(VecDeque::from([FakeSession {
-            incoming: incoming_rx,
-            outgoing: outgoing_tx,
-        }]))),
+        sessions: Arc::new(Mutex::new(VecDeque::from([
+            FakeSession {
+                incoming: incoming_rx,
+                outgoing: outgoing_tx,
+            },
+            FakeSession {
+                incoming: resync_incoming_rx,
+                outgoing: resync_outgoing_tx,
+            },
+        ]))),
     });
     let config = RealtimeConfig::new()
         .with_maximum_pending_commands(1)
         .unwrap()
-        .with_reconnect_policy(ReconnectPolicy::disabled());
+        .with_reconnect_policy(
+            ReconnectPolicy::new(
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+                Duration::ZERO,
+            )
+            .unwrap()
+            .with_maximum_attempts(Some(1)),
+        );
     let connection =
         ControlConnection::connect_with_connector(Arc::new(FakeProvider), card, config, connector)
             .await
@@ -59,6 +81,19 @@ async fn connection_performs_snapshot_handoff_and_correlates_commands() {
     let hello: Value = serde_json::from_str(&hello).unwrap();
     assert_eq!(hello["type"], "sync.hello");
     assert_eq!(hello["data"]["cursor"], "cursor-0");
+
+    // Server-initiated sync.required before live is answered with a fresh
+    // snapshot and second sync.hello on the SAME socket (syncPhaseResyncRequired).
+    incoming_tx
+        .send(WebSocketMessage::Text(
+            r#"{"type":"sync.required","data":{"reason":"ring_miss"}}"#.to_owned(),
+        ))
+        .await
+        .unwrap();
+    let resync_hello = outgoing_rx.recv().await.unwrap();
+    let resync_hello: Value = serde_json::from_str(&resync_hello).unwrap();
+    assert_eq!(resync_hello["type"], "sync.hello");
+    assert_eq!(resync_hello["data"]["cursor"], "cursor-0");
 
     let renewal = tokio::spawn({
         let connection = connection.clone();
@@ -104,7 +139,9 @@ async fn connection_performs_snapshot_handoff_and_correlates_commands() {
     connection.wait_until_live().await.unwrap();
     assert_eq!(connection.status(), ConnectionStatus::Live);
 
-    let mut gap_status = connection.subscribe_status();
+    // Once the server is live, a client-detected GEID ordering failure must
+    // replace the snapshot and reconnect a fresh socket instead of sending an
+    // illegal sync.hello on the live socket (which triggers 4004).
     incoming_tx
         .send(WebSocketMessage::Text(
             serde_json::json!({
@@ -121,20 +158,20 @@ async fn connection_performs_snapshot_handoff_and_correlates_commands() {
         ))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            if *gap_status.borrow() == ConnectionStatus::Syncing {
-                break;
-            }
-            gap_status.changed().await.unwrap();
-        }
-    })
-    .await
-    .unwrap();
-    let hello = outgoing_rx.recv().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), outgoing_rx.recv())
+            .await
+            .is_err()
+            || outgoing_rx.try_recv().is_err(),
+        "must not send sync.hello on the already-live socket"
+    );
+    let hello = tokio::time::timeout(Duration::from_secs(1), resync_outgoing_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
     let hello: Value = serde_json::from_str(&hello).unwrap();
     assert_eq!(hello["type"], "sync.hello");
-    incoming_tx
+    resync_incoming_tx
         .send(WebSocketMessage::Text(
             r#"{"type":"sync.complete","data":{"cursor":"cursor-0"}}"#.to_owned(),
         ))
@@ -153,11 +190,11 @@ async fn connection_performs_snapshot_handoff_and_correlates_commands() {
                 .await
         }
     });
-    let request = outgoing_rx.recv().await.unwrap();
+    let request = resync_outgoing_rx.recv().await.unwrap();
     let request: Value = serde_json::from_str(&request).unwrap();
     assert_eq!(request["type"], "presence.set");
     let request_id = request["request_id"].as_str().unwrap().to_owned();
-    incoming_tx
+    resync_incoming_tx
         .send(WebSocketMessage::Text(
             serde_json::json!({
                 "type": "command.ok",
@@ -179,13 +216,13 @@ async fn connection_performs_snapshot_handoff_and_correlates_commands() {
                 .await
         }
     });
-    let request = outgoing_rx.recv().await.unwrap();
+    let request = resync_outgoing_rx.recv().await.unwrap();
     let request: Value = serde_json::from_str(&request).unwrap();
     assert_eq!(request["type"], "auth.update");
     assert_eq!(request["data"]["access_token"], "access-2");
     assert!(request["data"].get("refresh_token").is_none());
     let request_id = request["request_id"].as_str().unwrap();
-    incoming_tx
+    resync_incoming_tx
         .send(WebSocketMessage::Text(
             serde_json::json!({
                 "type": "command.ok",
@@ -201,32 +238,6 @@ async fn connection_performs_snapshot_handoff_and_correlates_commands() {
         Some(4102444800000)
     );
 
-    let mut statuses = connection.subscribe_status();
-    incoming_tx
-        .send(WebSocketMessage::Text(
-            r#"{"type":"sync.required","data":{"reason":"ring_miss"}}"#.to_owned(),
-        ))
-        .await
-        .unwrap();
-    loop {
-        let current = *statuses.borrow();
-        if current == ConnectionStatus::Syncing {
-            break;
-        }
-        statuses.changed().await.unwrap();
-    }
-    let hello = outgoing_rx.recv().await.unwrap();
-    let hello: Value = serde_json::from_str(&hello).unwrap();
-    assert_eq!(hello["type"], "sync.hello");
-    assert_eq!(hello["data"]["cursor"], "cursor-0");
-    incoming_tx
-        .send(WebSocketMessage::Text(
-            r#"{"type":"sync.complete","data":{"cursor":"cursor-0"}}"#.to_owned(),
-        ))
-        .await
-        .unwrap();
-    connection.wait_until_live().await.unwrap();
-
     let canceled = tokio::spawn({
         let connection = connection.clone();
         async move {
@@ -238,7 +249,7 @@ async fn connection_performs_snapshot_handoff_and_correlates_commands() {
                 .await
         }
     });
-    let _ = tokio::time::timeout(Duration::from_secs(1), outgoing_rx.recv())
+    let _ = tokio::time::timeout(Duration::from_secs(1), resync_outgoing_rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -256,7 +267,7 @@ async fn connection_performs_snapshot_handoff_and_correlates_commands() {
                 .await
         }
     });
-    let _ = tokio::time::timeout(Duration::from_secs(1), outgoing_rx.recv())
+    let _ = tokio::time::timeout(Duration::from_secs(1), resync_outgoing_rx.recv())
         .await
         .unwrap()
         .unwrap();
@@ -274,7 +285,7 @@ async fn connection_performs_snapshot_handoff_and_correlates_commands() {
                 .await
         }
     });
-    let _ = outgoing_rx.recv().await.unwrap();
+    let _ = resync_outgoing_rx.recv().await.unwrap();
     connection.close().await.unwrap();
     assert!(matches!(pending.await.unwrap(), Err(RealtimeError::Closed)));
 }
