@@ -393,6 +393,9 @@ fn text_frame(
 }
 
 /// Maps the server's close codes to terminal or reconnectable failures.
+///
+/// Close code `4005` (`websocketCloseShutdown`) is sent during graceful server
+/// restarts and is intentionally treated as reconnectable transport loss.
 fn close_error(code: Option<u16>, reason: Option<String>) -> RealtimeError {
     let detail = || {
         reason
@@ -405,7 +408,7 @@ fn close_error(code: Option<u16>, reason: Option<String>) -> RealtimeError {
         Some(4002) => RealtimeError::Revoked(
             reason.unwrap_or_else(|| "server revoked the connection".to_owned()),
         ),
-        Some(4000 | 4003 | 4005) => RealtimeError::Protocol(format!(
+        Some(4000 | 4003) => RealtimeError::Protocol(format!(
             "WebSocket closed with terminal code {code:?}{}",
             detail()
         )),

@@ -237,3 +237,75 @@ async fn repro_p2_11_presence_updated_updates_self_user_presence() {
     let state = store.snapshot().await;
     assert_eq!(state.self_user.presence.status, "dnd");
 }
+
+/// P1-9: CommunityServer sends close code 4005 (websocketCloseShutdown) during
+/// graceful server restart. Client must reconnect rather than permanently closing.
+#[tokio::test]
+async fn repro_p1_9_close_code_4005_triggers_reconnect() {
+    let card = ServerCard::new("localhost", 18080, TransportScheme::Plain, None, None).unwrap();
+    let (tx1, rx1) = mpsc::channel(8);
+    let (out_tx1, mut out_rx1) = mpsc::channel(8);
+    tx1.send(WebSocketMessage::Text(
+        r#"{"type":"connection.ready","data":{"control_connection_id":"00000000000000000000000000000011","access_expires_at":4102444800000}}"#
+            .to_owned(),
+    ))
+    .await
+    .unwrap();
+    let (tx2, rx2) = mpsc::channel(8);
+    let (out_tx2, mut out_rx2) = mpsc::channel(8);
+    tx2.send(WebSocketMessage::Text(
+        r#"{"type":"connection.ready","data":{"control_connection_id":"00000000000000000000000000000022","access_expires_at":4102444800000}}"#
+            .to_owned(),
+    ))
+    .await
+    .unwrap();
+
+    let connector = Arc::new(FakeConnector {
+        sessions: Arc::new(Mutex::new(VecDeque::from([
+            FakeSession {
+                incoming: rx1,
+                outgoing: out_tx1,
+            },
+            FakeSession {
+                incoming: rx2,
+                outgoing: out_tx2,
+            },
+        ]))),
+    });
+    let policy = ReconnectPolicy::new(
+        Duration::from_millis(1),
+        Duration::from_millis(1),
+        Duration::ZERO,
+    )
+    .unwrap()
+    .with_maximum_attempts(Some(2));
+    let config = RealtimeConfig::new().with_reconnect_policy(policy);
+    let connection =
+        ControlConnection::connect_with_connector(Arc::new(FakeProvider), card, config, connector)
+            .await
+            .unwrap();
+
+    let _ = out_rx1.recv().await.unwrap();
+    tx1.send(WebSocketMessage::Text(
+        r#"{"type":"sync.complete","data":{"cursor":"cursor-0"}}"#.to_owned(),
+    ))
+    .await
+    .unwrap();
+    connection.wait_until_live().await.unwrap();
+
+    // Graceful server shutdown close code 4005.
+    tx1.send(WebSocketMessage::CloseFrame {
+        code: Some(4005),
+        reason: Some("server shutting down".to_owned()),
+    })
+    .await
+    .unwrap();
+
+    // Must reconnect and send sync.hello on the second socket.
+    let hello2 = tokio::time::timeout(Duration::from_secs(1), out_rx2.recv())
+        .await
+        .expect("client did not reconnect after close code 4005")
+        .expect("second socket hello");
+    assert!(hello2.contains("sync.hello"));
+    connection.close().await.unwrap();
+}
