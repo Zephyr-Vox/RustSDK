@@ -15,6 +15,7 @@ use crate::{
 struct SocketRuntime {
     machine: SyncMachine,
     server_live: bool,
+    reached_live: bool,
 }
 
 /// Runs one authenticated socket generation until shutdown, EOF, or a
@@ -23,10 +24,12 @@ struct SocketRuntime {
 pub(super) async fn run(
     inner: Arc<ConnectionInner>,
     mut session: Box<dyn crate::WebSocketSession>,
+    reached_live_out: &mut bool,
 ) -> Result<(), RealtimeError> {
     let mut runtime = SocketRuntime {
         machine: SyncMachine::new(&*inner.state.snapshot().await),
         server_live: false,
+        reached_live: false,
     };
     runtime.machine.begin_connecting()?;
     let mut stop_rx = inner.stop_tx.subscribe();
@@ -124,6 +127,9 @@ pub(super) async fn run(
                         return Err(RealtimeError::Closed);
                     }
                 };
+                if runtime.reached_live {
+                    *reached_live_out = true;
+                }
                 if processed {
                     return Ok(());
                 }
@@ -199,6 +205,7 @@ async fn process_frame(
             // `wait_until_live` is also the host's publication barrier. Do
             // not advertise Live until all events that arrived during replay
             // have been installed in the state projection.
+            runtime.reached_live = true;
             set_status(inner, ConnectionStatus::Live);
             Ok(())
         }

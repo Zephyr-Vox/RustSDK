@@ -9,8 +9,9 @@ use tokio::{
     sync::{Mutex, mpsc},
 };
 use zephyrvox_realtime::{
-    ControlConnection, RealtimeConfig, RealtimeError, ReconnectPolicy, StateStore, SyncComplete,
-    SyncMachine, TokioTungsteniteConnector, WebSocketConnector, WebSocketMessage,
+    ConnectionStatus, ControlConnection, RealtimeConfig, RealtimeError, ReconnectPolicy,
+    StateStore, SyncComplete, SyncMachine, TokioTungsteniteConnector, WebSocketConnector,
+    WebSocketMessage,
 };
 use zephyrvox_types::{Cursor, Presence, Snowflake, UserPresence};
 use zephyrvox_wire::{ServerCard, TransportScheme};
@@ -307,5 +308,86 @@ async fn repro_p1_9_close_code_4005_triggers_reconnect() {
         .expect("client did not reconnect after close code 4005")
         .expect("second socket hello");
     assert!(hello2.contains("sync.hello"));
+    connection.close().await.unwrap();
+}
+
+/// P2-13: Reconnect attempt counter must reset after reaching Live so that
+/// maximum_attempts(Some(1)) allows consecutive isolated disconnects over time.
+#[tokio::test]
+async fn repro_p2_13_reconnect_attempt_counter_resets_after_live() {
+    let card = ServerCard::new("localhost", 18080, TransportScheme::Plain, None, None).unwrap();
+    let make_session = |suffix: &str| {
+        let (tx, rx) = mpsc::channel(8);
+        let (out_tx, out_rx) = mpsc::channel(8);
+        tx.try_send(WebSocketMessage::Text(format!(
+            r#"{{"type":"connection.ready","data":{{"control_connection_id":"000000000000000000000000000000{suffix}","access_expires_at":4102444800000}}}}"#
+        )))
+        .unwrap();
+        (tx, out_rx, FakeSession { incoming: rx, outgoing: out_tx })
+    };
+    let (tx1, mut out1, s1) = make_session("11");
+    let (tx2, mut out2, s2) = make_session("22");
+    let (tx3, mut out3, s3) = make_session("33");
+
+    let connector = Arc::new(FakeConnector {
+        sessions: Arc::new(Mutex::new(VecDeque::from([s1, s2, s3]))),
+    });
+    let policy = ReconnectPolicy::new(
+        Duration::from_millis(1),
+        Duration::from_millis(1),
+        Duration::ZERO,
+    )
+    .unwrap()
+    .with_maximum_attempts(Some(1));
+    let config = RealtimeConfig::new().with_reconnect_policy(policy);
+    let connection =
+        ControlConnection::connect_with_connector(Arc::new(FakeProvider), card, config, connector)
+            .await
+            .unwrap();
+
+    // Session 1 -> Live
+    let _ = out1.recv().await.unwrap();
+    tx1.send(WebSocketMessage::Text(
+        r#"{"type":"sync.complete","data":{"cursor":"cursor-0"}}"#.to_owned(),
+    ))
+    .await
+    .unwrap();
+    connection.wait_until_live().await.unwrap();
+
+    // First disconnect -> Session 2 -> Live
+    tx1.send(WebSocketMessage::Close(Some("blip 1".to_owned())))
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), out2.recv())
+        .await
+        .expect("reconnect 1")
+        .unwrap();
+    tx2.send(WebSocketMessage::Text(
+        r#"{"type":"sync.complete","data":{"cursor":"cursor-0"}}"#.to_owned(),
+    ))
+    .await
+    .unwrap();
+    connection.wait_until_live().await.unwrap();
+    assert_eq!(
+        connection.control_connection_id().await.unwrap().to_hex(),
+        "00000000000000000000000000000022"
+    );
+
+    // Second isolated disconnect -> MUST still reconnect to Session 3 because attempt reset!
+    tx2.send(WebSocketMessage::Close(Some("blip 2".to_owned())))
+        .await
+        .unwrap();
+    let hello3 = tokio::time::timeout(Duration::from_secs(1), out3.recv())
+        .await
+        .expect("attempt counter never reset after reaching Live; 2nd disconnect permanently closed")
+        .expect("hello 3");
+    assert!(hello3.contains("sync.hello"));
+    tx3.send(WebSocketMessage::Text(
+        r#"{"type":"sync.complete","data":{"cursor":"cursor-0"}}"#.to_owned(),
+    ))
+    .await
+    .unwrap();
+    connection.wait_until_live().await.unwrap();
+    assert_eq!(connection.status(), ConnectionStatus::Live);
     connection.close().await.unwrap();
 }

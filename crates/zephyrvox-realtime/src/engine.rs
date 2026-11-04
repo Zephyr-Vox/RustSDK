@@ -8,13 +8,15 @@ mod socket;
 pub(crate) async fn run(inner: Arc<ConnectionInner>) {
     let policy = inner.config.reconnect_policy();
     let mut attempt = 0_usize;
+    let mut has_connected = false;
+
     loop {
         if is_stopped(&inner) {
             break;
         }
         set_status(
             &inner,
-            if attempt == 0 {
+            if !has_connected && attempt == 0 {
                 ConnectionStatus::Connecting
             } else {
                 ConnectionStatus::Reconnecting
@@ -35,10 +37,17 @@ pub(crate) async fn run(inner: Arc<ConnectionInner>) {
             }
         };
 
+        let mut reached_live = false;
         let result = match connect_socket(&inner, access_token).await {
-            Ok(session) => socket::run(Arc::clone(&inner), session).await,
+            Ok(session) => {
+                has_connected = true;
+                socket::run(Arc::clone(&inner), session, &mut reached_live).await
+            }
             Err(error) => Err(error),
         };
+        if reached_live {
+            attempt = 0;
+        }
         // Remove generation-owned identity and waiters before exposing the
         // disconnect notification. Event handlers must never observe an old
         // control ID after the socket that owned it has ended.
