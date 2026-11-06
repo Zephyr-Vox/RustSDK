@@ -1,8 +1,10 @@
 use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
-use tokio::time::timeout;
+use tokio::{
+    sync::mpsc,
+    time::{Instant, Sleep, timeout},
+};
 
 use super::{is_stopped, resolve_pending, set_status};
 use crate::{
@@ -11,6 +13,8 @@ use crate::{
     connection::ConnectionInner,
     frame::{ServerFrame, encode_sync_hello, parse_server_frame},
 };
+
+const LIVENESS_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct SocketRuntime {
     machine: SyncMachine,
@@ -85,6 +89,9 @@ pub(super) async fn run(
     }
     set_status(&inner, ConnectionStatus::Syncing);
 
+    let liveness = tokio::time::sleep(LIVENESS_TIMEOUT);
+    tokio::pin!(liveness);
+
     loop {
         tokio::select! {
             changed = stop_rx.changed() => {
@@ -93,6 +100,9 @@ pub(super) async fn run(
                     return Ok(());
                 }
                 return Err(RealtimeError::Closed);
+            }
+            () = &mut liveness => {
+                return Err(RealtimeError::Transport("WebSocket liveness timeout".to_owned()));
             }
             outgoing = outbound_rx.recv() => {
                 match outgoing {
@@ -111,12 +121,12 @@ pub(super) async fn run(
                     None => return Err(RealtimeError::Closed),
                 }
             }
-            incoming = timeout(Duration::from_secs(60), session.receive()) => {
-                let incoming = incoming
-                    .map_err(|_| RealtimeError::Transport("WebSocket liveness timeout".to_owned()))??;
+            incoming = session.receive() => {
+                let incoming = incoming?;
                 let Some(incoming) = incoming else {
                     return Err(RealtimeError::Transport("WebSocket peer closed".to_owned()));
                 };
+                reset_liveness(&mut liveness);
                 let processed = tokio::select! {
                     result = process_message(&inner, &mut runtime, &mut *session, incoming) => result?,
                     changed = stop_rx.changed() => {
@@ -136,6 +146,10 @@ pub(super) async fn run(
             }
         }
     }
+}
+
+fn reset_liveness(liveness: &mut std::pin::Pin<&mut Sleep>) {
+    liveness.as_mut().reset(Instant::now() + LIVENESS_TIMEOUT);
 }
 
 /// Processes one transport message and returns `true` only when the socket
