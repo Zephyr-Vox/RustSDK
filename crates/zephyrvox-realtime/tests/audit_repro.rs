@@ -10,10 +10,10 @@ use tokio::{
 };
 use zephyrvox_realtime::{
     ConnectionStatus, ControlConnection, RealtimeConfig, RealtimeError, ReconnectPolicy,
-    StateStore, SyncComplete, SyncMachine, TokioTungsteniteConnector, WebSocketConnector,
-    WebSocketMessage,
+    ServerFrame, StateStore, SyncComplete, SyncMachine, TokioTungsteniteConnector,
+    WebSocketConnector, WebSocketMessage, parse_server_frame,
 };
-use zephyrvox_types::{Cursor, Presence, Snowflake, UserPresence};
+use zephyrvox_types::{Cursor, EventScope, Presence, Snowflake, UserPresence};
 use zephyrvox_wire::{ServerCard, TransportScheme};
 
 use support::{
@@ -167,78 +167,6 @@ async fn repro_p0_5_ipv6_websocket_connector_accepts_card_authority() {
     server.await.unwrap();
 }
 
-/// P2-14: Server hard caps response lane at MaxWebSocketResponseItems = 16.
-#[test]
-fn repro_p2_14_pending_command_limit_matches_server_cap() {
-    let default_limit = RealtimeConfig::new().maximum_pending_commands();
-    assert!(
-        default_limit <= 16,
-        "default maximum_pending_commands ({default_limit}) exceeds CommunityServer limit of 16"
-    );
-    assert!(
-        RealtimeConfig::new().with_maximum_pending_commands(17).is_err(),
-        "configuring >16 pending commands exceeds server cap and triggers 4000/4006 disconnect"
-    );
-}
-
-/// P2-19: SyncMachine::accept_complete must not overwrite cursor with an older
-/// complete.cursor when live events were queued during Syncing.
-#[test]
-fn repro_p2_19_accept_complete_does_not_regress_cursor() {
-    let mut machine = SyncMachine::new(&empty_client_state());
-    machine.begin_connecting().unwrap();
-    machine.accept_ready(control_id()).unwrap();
-    machine.begin_sync().unwrap();
-
-    let live = state_event(2, "server.updated", serde_json::json!({}));
-    assert!(machine.accept_live_event(live).unwrap().is_none());
-    assert_eq!(machine.cursor().as_str(), "cursor-2");
-
-    let released = machine
-        .accept_complete(&SyncComplete {
-            cursor: Cursor::new("cursor-1").unwrap(),
-        })
-        .unwrap();
-    assert_eq!(released.len(), 1);
-    assert_eq!(
-        machine.cursor().as_str(),
-        "cursor-2",
-        "accept_complete regressed cursor to older complete.cursor"
-    );
-}
-
-/// P2-11: CommunityServer emits presence.updated (not self.updated) when the
-/// user goes online or calls presence.set. state.self_user.presence must update.
-#[tokio::test]
-async fn repro_p2_11_presence_updated_updates_self_user_presence() {
-    let mut snap = snapshot();
-    snap.state.self_state.presence = Presence {
-        status: "offline".to_owned(),
-        activity: None,
-    };
-    let store = StateStore::from_snapshot(snap);
-
-    let event = state_event(
-        1,
-        "presence.updated",
-        serde_json::json!({
-            "user": UserPresence {
-                user_id: Snowflake::new(1).unwrap(),
-                nickname: "Owner".to_owned(),
-                avatar: None,
-                presence: Presence {
-                    status: "dnd".to_owned(),
-                    activity: None,
-                },
-            }
-        }),
-    );
-    store.apply_event(event).await.unwrap();
-
-    let state = store.snapshot().await;
-    assert_eq!(state.self_user.presence.status, "dnd");
-}
-
 /// P1-9: CommunityServer sends close code 4005 (websocketCloseShutdown) during
 /// graceful server restart. Client must reconnect rather than permanently closing.
 #[tokio::test]
@@ -309,6 +237,38 @@ async fn repro_p1_9_close_code_4005_triggers_reconnect() {
         .expect("second socket hello");
     assert!(hello2.contains("sync.hello"));
     connection.close().await.unwrap();
+}
+
+/// P2-11: CommunityServer emits presence.updated (not self.updated) when the
+/// user goes online or calls presence.set. state.self_user.presence must update.
+#[tokio::test]
+async fn repro_p2_11_presence_updated_updates_self_user_presence() {
+    let mut snap = snapshot();
+    snap.state.self_state.presence = Presence {
+        status: "offline".to_owned(),
+        activity: None,
+    };
+    let store = StateStore::from_snapshot(snap);
+
+    let event = state_event(
+        1,
+        "presence.updated",
+        serde_json::json!({
+            "user": UserPresence {
+                user_id: Snowflake::new(1).unwrap(),
+                nickname: "Owner".to_owned(),
+                avatar: None,
+                presence: Presence {
+                    status: "dnd".to_owned(),
+                    activity: None,
+                },
+            }
+        }),
+    );
+    store.apply_event(event).await.unwrap();
+
+    let state = store.snapshot().await;
+    assert_eq!(state.self_user.presence.status, "dnd");
 }
 
 /// P2-13: Reconnect attempt counter must reset after reaching Live so that
@@ -390,4 +350,69 @@ async fn repro_p2_13_reconnect_attempt_counter_resets_after_live() {
     connection.wait_until_live().await.unwrap();
     assert_eq!(connection.status(), ConnectionStatus::Live);
     connection.close().await.unwrap();
+}
+
+/// P2-14: Server hard caps response lane at MaxWebSocketResponseItems = 16.
+#[test]
+fn repro_p2_14_pending_command_limit_matches_server_cap() {
+    let default_limit = RealtimeConfig::new().maximum_pending_commands();
+    assert!(
+        default_limit <= 16,
+        "default maximum_pending_commands ({default_limit}) exceeds CommunityServer limit of 16"
+    );
+    assert!(
+        RealtimeConfig::new().with_maximum_pending_commands(17).is_err(),
+        "configuring >16 pending commands exceeds server cap and triggers 4000/4006 disconnect"
+    );
+}
+
+/// P2-19: SyncMachine::accept_complete must not overwrite cursor with an older
+/// complete.cursor when live events were queued during Syncing.
+#[test]
+fn repro_p2_19_accept_complete_does_not_regress_cursor() {
+    let mut machine = SyncMachine::new(&empty_client_state());
+    machine.begin_connecting().unwrap();
+    machine.accept_ready(control_id()).unwrap();
+    machine.begin_sync().unwrap();
+
+    let live = state_event(2, "server.updated", serde_json::json!({}));
+    assert!(machine.accept_live_event(live).unwrap().is_none());
+    assert_eq!(machine.cursor().as_str(), "cursor-2");
+
+    let released = machine
+        .accept_complete(&SyncComplete {
+            cursor: Cursor::new("cursor-1").unwrap(),
+        })
+        .unwrap();
+    assert_eq!(released.len(), 1);
+    assert_eq!(
+        machine.cursor().as_str(),
+        "cursor-2",
+        "accept_complete regressed cursor to older complete.cursor"
+    );
+}
+
+/// P3-20: voice.stats telemetry frames include class="telemetry" and
+/// scope={"type":"session","id":"<32hex>"}; parser must decode session_id and metrics.
+#[test]
+fn repro_p3_20_voice_stats_preserves_scope_and_class() {
+    let raw = r#"{"type":"voice.stats","class":"telemetry","scope":{"type":"session","id":"00112233445566778899aabbccddeeff"},"data":{"packets_received":10,"latency_ms":12}}"#;
+    let frame = parse_server_frame(raw).unwrap();
+    match frame {
+        ServerFrame::VoiceStats(stats) => {
+            assert_eq!(stats.session_id.to_hex(), "00112233445566778899aabbccddeeff");
+            assert_eq!(stats.data.packets_received, 10);
+            assert_eq!(stats.data.latency_ms, 12);
+        }
+        other => panic!("expected ServerFrame::VoiceStats, got {other:?}"),
+    }
+}
+
+/// Sanity helper reference so EventScope stays imported cleanly if needed.
+#[allow(dead_code)]
+fn _scope_ref() -> EventScope {
+    EventScope {
+        kind: "server".to_owned(),
+        id: None,
+    }
 }

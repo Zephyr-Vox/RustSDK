@@ -50,8 +50,8 @@ pub use zephyrvox_http::{
 pub use zephyrvox_realtime::{
     AccessToken, CommandAck, CommandError, ConnectionStatus, ControlConnection, RealtimeConfig,
     RealtimeError, ReconnectPolicy, SnapshotProvider, StateApplyError, StateEventReceiver,
-    StateStore, SyncError, SyncMachine, SyncPhase, TokioTungsteniteConnector, WebSocketConnector,
-    WebSocketMessage, WebSocketSession,
+    StateStore, SyncError, SyncMachine, SyncPhase, TokioTungsteniteConnector, VoiceStats,
+    VoiceStatsData, WebSocketConnector, WebSocketMessage, WebSocketSession,
 };
 
 pub use zephyrvox_types::{

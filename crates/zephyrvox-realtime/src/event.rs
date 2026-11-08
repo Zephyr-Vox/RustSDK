@@ -1,4 +1,4 @@
-use crate::{ConnectionStatus, UnknownFrame};
+use crate::{ConnectionStatus, UnknownFrame, VoiceStats};
 use zephyrvox_types::{ControlConnectionId, StateEvent, VoiceAuthority};
 
 /// Events emitted by a [`crate::ControlConnection`] in arrival order.
@@ -32,6 +32,8 @@ pub enum ClientEvent {
         /// Authority that became invalid at the snapshot boundary.
         authority: VoiceAuthority,
     },
+    /// Latest-only telemetry for one active voice session.
+    VoiceStats(VoiceStats),
     /// A socket generation ended before another one was started.
     Disconnected {
         /// Diagnostic reason without credentials or voice keys.

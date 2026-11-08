@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::{CommandError, RealtimeError};
-use zephyrvox_types::{ControlConnectionId, Cursor, Geid, StateEvent};
+use zephyrvox_types::{ControlConnectionId, Cursor, Geid, StateEvent, VoiceSessionId};
 
 /// The first server frame after a successful WebSocket upgrade.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -45,6 +45,41 @@ pub struct AuthRevoked {
     pub reason: String,
 }
 
+/// Latest-only transport diagnostics for one active voice session.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct VoiceStatsData {
+    /// Total c2s packets received by the server for this session.
+    #[serde(default)]
+    pub packets_received: u64,
+    /// Total packets dropped for this session.
+    #[serde(default)]
+    pub packets_dropped: u64,
+    /// Measured packet loss percentage.
+    #[serde(default)]
+    pub packet_loss_percent: f64,
+    /// Estimated session bitrate in bits per second.
+    #[serde(default)]
+    pub bitrate_bps: u64,
+    /// Measured jitter in milliseconds.
+    #[serde(default)]
+    pub jitter_ms: i64,
+    /// Measured round-trip latency in milliseconds.
+    #[serde(default)]
+    pub latency_ms: i64,
+    /// Server-reported congestion classification, when present.
+    #[serde(default)]
+    pub congestion_level: Option<String>,
+}
+
+/// One session-scoped `voice.stats` telemetry frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VoiceStats {
+    /// Voice session identifier from `scope.id`.
+    pub session_id: VoiceSessionId,
+    /// Latest diagnostic counters and network measurements.
+    pub data: VoiceStatsData,
+}
+
 /// An unrecognized non-state server frame retained for forward compatibility.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnknownFrame {
@@ -52,6 +87,10 @@ pub struct UnknownFrame {
     pub frame_type: String,
     /// Optional command correlation identifier.
     pub request_id: Option<String>,
+    /// Optional frame class (such as `telemetry`).
+    pub class: Option<String>,
+    /// Optional frame scope object.
+    pub scope: Option<Value>,
     /// Untyped frame data retained without silently treating it as state.
     pub data: Value,
 }
@@ -75,6 +114,8 @@ pub enum ServerFrame {
     CommandError(CommandError),
     /// Terminal authentication revocation notice.
     AuthRevoked(AuthRevoked),
+    /// Session-scoped voice transport telemetry.
+    VoiceStats(VoiceStats),
     /// Unknown telemetry or future control frame.
     Unknown(UnknownFrame),
 }
@@ -86,7 +127,18 @@ struct Envelope {
     #[serde(default)]
     request_id: Option<String>,
     #[serde(default)]
+    class: Option<String>,
+    #[serde(default)]
+    scope: Option<Value>,
+    #[serde(default)]
     data: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionScope {
+    #[serde(rename = "type")]
+    kind: String,
+    id: VoiceSessionId,
 }
 
 #[derive(Debug, Deserialize)]
@@ -155,9 +207,30 @@ pub fn parse_server_frame(payload: &str) -> Result<ServerFrame, RealtimeError> {
             }))
         }
         "auth.revoked" => decode(envelope.data, "auth.revoked").map(ServerFrame::AuthRevoked),
+        "voice.stats" if envelope.class.as_deref() == Some("telemetry") => {
+            if let Some(scope_value) = envelope.scope.clone()
+                && let Ok(scope) = serde_json::from_value::<SessionScope>(scope_value)
+                && scope.kind == "session"
+            {
+                let data: VoiceStatsData = decode(envelope.data, "voice.stats")?;
+                return Ok(ServerFrame::VoiceStats(VoiceStats {
+                    session_id: scope.id,
+                    data,
+                }));
+            }
+            Ok(ServerFrame::Unknown(UnknownFrame {
+                frame_type: "voice.stats".to_owned(),
+                request_id: envelope.request_id,
+                class: envelope.class,
+                scope: envelope.scope,
+                data: envelope.data,
+            }))
+        }
         frame_type => Ok(ServerFrame::Unknown(UnknownFrame {
             frame_type: frame_type.to_owned(),
             request_id: envelope.request_id,
+            class: envelope.class,
+            scope: envelope.scope,
             data: envelope.data,
         })),
     }

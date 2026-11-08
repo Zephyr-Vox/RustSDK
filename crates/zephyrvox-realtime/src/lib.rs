@@ -31,7 +31,7 @@ pub use error::{CommandError, RealtimeError, StateApplyError, SyncError};
 pub use event::ClientEvent;
 pub use frame::{
     AuthRevoked, ConnectionReady, ServerFrame, SyncComplete, SyncReplay, SyncRequired,
-    UnknownFrame, parse_server_frame,
+    UnknownFrame, VoiceStats, VoiceStatsData, parse_server_frame,
 };
 pub use future::BoxFuture;
 pub use provider::SnapshotProvider;

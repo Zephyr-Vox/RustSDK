@@ -34,6 +34,8 @@ pub enum ClientEvent {
     State(StateEvent),
     /// A voice authority or local media session changed lifecycle.
     Voice(VoiceEvent),
+    /// Latest-only telemetry for one active voice session.
+    VoiceStats(zephyrvox_realtime::VoiceStats),
     /// A socket generation ended before a replacement was ready.
     Disconnected {
         /// Sanitized diagnostic reason.
@@ -82,6 +84,7 @@ impl From<RealtimeClientEvent> for ClientEvent {
             RealtimeClientEvent::VoiceLost { authority } => {
                 Self::Voice(VoiceEvent::Lost { authority })
             }
+            RealtimeClientEvent::VoiceStats(stats) => Self::VoiceStats(stats),
             RealtimeClientEvent::Disconnected { reason } => Self::Disconnected { reason },
             RealtimeClientEvent::Unknown(frame) => Self::Unknown(frame),
         }

@@ -260,6 +260,10 @@ async fn process_frame(
             Ok(())
         }
         ServerFrame::AuthRevoked(reason) => Err(RealtimeError::Revoked(reason.reason)),
+        ServerFrame::VoiceStats(stats) => {
+            let _ = inner.event_tx.send(ClientEvent::VoiceStats(stats));
+            Ok(())
+        }
         ServerFrame::Unknown(frame) if frame.frame_type.starts_with("state.") => {
             let reason = frame.frame_type;
             let _ = inner.event_tx.send(ClientEvent::SyncRequired {
