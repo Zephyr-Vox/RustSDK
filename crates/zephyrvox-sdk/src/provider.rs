@@ -37,6 +37,18 @@ impl SnapshotProvider for HttpSnapshotProvider {
             })
         })
     }
+
+    fn refresh_access_token(&self) -> BoxFuture<'static, Result<AccessToken, RealtimeError>> {
+        let api = self.api.clone();
+        Box::pin(async move {
+            let tokens = api.auth().refresh().await.map_err(map_http_error)?;
+            AccessToken::new(tokens.access_token().as_str()).map_err(|_| {
+                RealtimeError::Provider(
+                    "token refresh returned an invalid access token".to_owned(),
+                )
+            })
+        })
+    }
 }
 
 /// Maps HTTP lifecycle failures without exposing secret material to realtime.

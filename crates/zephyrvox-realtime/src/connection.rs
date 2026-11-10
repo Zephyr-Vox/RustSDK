@@ -280,13 +280,19 @@ impl ControlConnection {
 
     /// Creates a bounded, connection-local request identifier.
     fn next_request_id(&self) -> String {
-        let sequence = self.inner.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-        let millis = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-            .as_millis();
-        format!("zv-{millis:011x}-{sequence:016x}")
+        next_request_id(&self.inner.sequence)
     }
+}
+
+/// Allocates one bounded request identifier shared by caller commands and
+/// background access-lease renewals.
+pub(crate) fn next_request_id(sequence: &AtomicU64) -> String {
+    let seq = sequence.fetch_add(1, Ordering::Relaxed) + 1;
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_millis();
+    format!("zv-{millis:011x}-{seq:016x}")
 }
 
 /// Removes a command waiter if its caller drops the future before the server

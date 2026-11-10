@@ -22,4 +22,14 @@ pub trait SnapshotProvider: Send + Sync {
     /// returning an unusable token. The token is sent only as an upgrade
     /// header by the realtime transport.
     fn access_token(&self) -> BoxFuture<'static, Result<AccessToken, RealtimeError>>;
+
+    /// Refreshes the access lease using an out-of-band credential mechanism
+    /// (such as HTTP refresh rotation) without exposing any refresh token to
+    /// the WebSocket layer.
+    ///
+    /// Providers that do not support token refresh inherit the default
+    /// implementation returning [`RealtimeError::AuthenticationExpired`].
+    fn refresh_access_token(&self) -> BoxFuture<'static, Result<AccessToken, RealtimeError>> {
+        Box::pin(async { Err(RealtimeError::AuthenticationExpired) })
+    }
 }

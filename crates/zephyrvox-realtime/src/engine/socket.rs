@@ -1,5 +1,7 @@
-use std::sync::{Arc, atomic::Ordering};
-use std::time::Duration;
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use tokio::{
     sync::mpsc,
@@ -8,18 +10,25 @@ use tokio::{
 
 use super::{is_stopped, resolve_pending, set_status};
 use crate::{
-    ClientEvent, ConnectionStatus, RealtimeError, StateApplyError, SyncError, SyncMachine,
-    WebSocketMessage,
-    connection::ConnectionInner,
-    frame::{ServerFrame, encode_sync_hello, parse_server_frame},
+    AccessToken, BoxFuture, ClientEvent, ConnectionStatus, RealtimeError, StateApplyError,
+    SyncError, SyncMachine, WebSocketMessage,
+    connection::{ConnectionInner, next_request_id},
+    frame::{ServerFrame, encode_auth_update, encode_sync_hello, parse_server_frame},
 };
 
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_RENEW_LEAD_MS: i64 = 60_000;
+const MAX_RENEW_SLEEP_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+const TRANSIENT_RENEW_RETRY_MAX: Duration = Duration::from_secs(5);
 
 struct SocketRuntime {
     machine: SyncMachine,
     server_live: bool,
     reached_live: bool,
+    lease_renew_enabled: bool,
+    in_flight_auth_update: Option<String>,
+    next_lease_expires_at: Option<i64>,
+    retry_renew_after: Option<Duration>,
 }
 
 /// Runs one authenticated socket generation until shutdown, EOF, or a
@@ -34,6 +43,10 @@ pub(super) async fn run(
         machine: SyncMachine::new(&*inner.state.snapshot().await),
         server_live: false,
         reached_live: false,
+        lease_renew_enabled: true,
+        in_flight_auth_update: None,
+        next_lease_expires_at: None,
+        retry_renew_after: None,
     };
     runtime.machine.begin_connecting()?;
     let mut stop_rx = inner.stop_tx.subscribe();
@@ -92,7 +105,31 @@ pub(super) async fn run(
     let liveness = tokio::time::sleep(LIVENESS_TIMEOUT);
     tokio::pin!(liveness);
 
+    let (mut lease_renew_armed, initial_renew_delay) =
+        schedule_lease_renewal(ready.access_expires_at);
+    let lease_renew = tokio::time::sleep(initial_renew_delay);
+    tokio::pin!(lease_renew);
+    let mut pending_refresh: Option<BoxFuture<'static, Result<AccessToken, RealtimeError>>> = None;
+
     loop {
+        if let Some(expires_at) = runtime.next_lease_expires_at.take() {
+            if runtime.lease_renew_enabled {
+                let (armed, delay) = schedule_lease_renewal(expires_at);
+                lease_renew_armed = armed;
+                if armed {
+                    lease_renew.as_mut().reset(Instant::now() + delay);
+                }
+            } else {
+                lease_renew_armed = false;
+            }
+        }
+        if let Some(delay) = runtime.retry_renew_after.take() {
+            if runtime.lease_renew_enabled {
+                lease_renew_armed = true;
+                lease_renew.as_mut().reset(Instant::now() + delay);
+            }
+        }
+
         tokio::select! {
             changed = stop_rx.changed() => {
                 if changed.is_ok() && *stop_rx.borrow() {
@@ -103,6 +140,58 @@ pub(super) async fn run(
             }
             () = &mut liveness => {
                 return Err(RealtimeError::Transport("WebSocket liveness timeout".to_owned()));
+            }
+            () = &mut lease_renew, if lease_renew_armed
+                && runtime.lease_renew_enabled
+                && pending_refresh.is_none()
+                && runtime.in_flight_auth_update.is_none() =>
+            {
+                let expires_at = inner.access_expires_at.load(Ordering::Acquire);
+                if let Some(more_delay) = long_horizon_remaining_delay(expires_at) {
+                    lease_renew.as_mut().reset(Instant::now() + more_delay);
+                } else {
+                    lease_renew_armed = false;
+                    pending_refresh = Some(inner.provider.refresh_access_token());
+                }
+            }
+            refresh_result = async {
+                pending_refresh
+                    .as_mut()
+                    .expect("pending_refresh branch guarded by is_some")
+                    .await
+            }, if pending_refresh.is_some() => {
+                pending_refresh = None;
+                match refresh_result {
+                    Ok(token) => {
+                        let request_id = next_request_id(&inner.sequence);
+                        let frame = encode_auth_update(&request_id, &token)?;
+                        runtime.in_flight_auth_update = Some(request_id);
+                        tokio::select! {
+                            result = session.send_text(frame) => result?,
+                            changed = stop_rx.changed() => {
+                                if changed.is_ok() && is_stopped(&inner) {
+                                    close_session(&mut *session).await;
+                                    return Ok(());
+                                }
+                                return Err(RealtimeError::Closed);
+                            }
+                        }
+                    }
+                    Err(
+                        RealtimeError::AuthenticationExpired
+                        | RealtimeError::AuthenticationRequired,
+                    ) => {
+                        // Provider either does not support refresh or the refresh
+                        // token is no longer valid; do not busy-loop renewal.
+                        runtime.lease_renew_enabled = false;
+                        lease_renew_armed = false;
+                    }
+                    Err(_) => {
+                        let expires_at = inner.access_expires_at.load(Ordering::Acquire);
+                        runtime.retry_renew_after =
+                            Some(transient_renew_retry_delay(expires_at));
+                    }
+                }
             }
             outgoing = outbound_rx.recv() => {
                 match outgoing {
@@ -150,6 +239,55 @@ pub(super) async fn run(
 
 fn reset_liveness(liveness: &mut std::pin::Pin<&mut Sleep>) {
     liveness.as_mut().reset(Instant::now() + LIVENESS_TIMEOUT);
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(Duration::ZERO)
+        .as_millis() as i64
+}
+
+/// Computes the initial sleep duration before proactively renewing an access
+/// lease. Extremely distant timestamps are capped to [`MAX_RENEW_SLEEP_MS`]
+/// and re-evaluated on wakeup so Tokio's timer wheel never overflows.
+fn schedule_lease_renewal(access_expires_at: i64) -> (bool, Duration) {
+    if access_expires_at <= 0 {
+        return (false, Duration::from_secs(60));
+    }
+    let remaining_ms = access_expires_at.saturating_sub(now_unix_ms());
+    if remaining_ms <= 0 {
+        return (true, Duration::ZERO);
+    }
+    let lead_ms = (remaining_ms / 3).clamp(1, MAX_RENEW_LEAD_MS);
+    let wait_ms = remaining_ms.saturating_sub(lead_ms).min(MAX_RENEW_SLEEP_MS);
+    (true, Duration::from_millis(wait_ms as u64))
+}
+
+/// When a capped 30-day sleep wakes early for a far-future lease, returns the
+/// next sleep interval; returns `None` once we are inside the renewal window.
+fn long_horizon_remaining_delay(access_expires_at: i64) -> Option<Duration> {
+    if access_expires_at <= 0 {
+        return None;
+    }
+    let remaining_ms = access_expires_at.saturating_sub(now_unix_ms());
+    if remaining_ms <= MAX_RENEW_LEAD_MS {
+        return None;
+    }
+    let lead_ms = (remaining_ms / 3).clamp(1, MAX_RENEW_LEAD_MS);
+    let wait_ms = remaining_ms.saturating_sub(lead_ms);
+    if wait_ms > 1_000 {
+        Some(Duration::from_millis(wait_ms.min(MAX_RENEW_SLEEP_MS) as u64))
+    } else {
+        None
+    }
+}
+
+fn transient_renew_retry_delay(access_expires_at: i64) -> Duration {
+    let remaining_ms = access_expires_at.saturating_sub(now_unix_ms()).max(50);
+    let half = Duration::from_millis((remaining_ms / 2) as u64);
+    half.min(TRANSIENT_RENEW_RETRY_MAX)
+        .max(Duration::from_millis(50))
 }
 
 /// Processes one transport message and returns `true` only when the socket
@@ -244,13 +382,26 @@ async fn process_frame(
             Ok(())
         }
         ServerFrame::CommandOk(ack) => {
+            if runtime.in_flight_auth_update.as_deref() == Some(ack.request_id.as_str()) {
+                runtime.in_flight_auth_update = None;
+            }
             if let Some(expires_at) = ack.expires_at {
                 inner.access_expires_at.store(expires_at, Ordering::Release);
+                runtime.next_lease_expires_at = Some(expires_at);
             }
             resolve_pending(inner, ack.request_id.clone(), Ok(ack));
             Ok(())
         }
         ServerFrame::CommandError(error) => {
+            if runtime.in_flight_auth_update.as_deref() == Some(error.request_id.as_str()) {
+                runtime.in_flight_auth_update = None;
+                if error.retryable {
+                    let expires_at = inner.access_expires_at.load(Ordering::Acquire);
+                    runtime.retry_renew_after = Some(transient_renew_retry_delay(expires_at));
+                } else {
+                    runtime.lease_renew_enabled = false;
+                }
+            }
             let request_id = error.request_id.clone();
             resolve_pending(
                 inner,
