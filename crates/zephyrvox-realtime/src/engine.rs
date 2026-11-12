@@ -9,6 +9,8 @@ pub(crate) async fn run(inner: Arc<ConnectionInner>) {
     let policy = inner.config.reconnect_policy();
     let mut attempt = 0_usize;
     let mut has_connected = false;
+    let mut next_access_token: Option<crate::AccessToken> = None;
+    let mut auth_refresh_attempted = false;
 
     loop {
         if is_stopped(&inner) {
@@ -23,18 +25,21 @@ pub(crate) async fn run(inner: Arc<ConnectionInner>) {
             },
         );
 
-        let access_token = match load_access_token(&inner).await {
-            Ok(token) => token,
-            Err(error) => {
-                if terminal_error(&error) || !policy.enabled() {
-                    break;
+        let access_token = match next_access_token.take() {
+            Some(token) => token,
+            None => match load_access_token(&inner).await {
+                Ok(token) => token,
+                Err(error) => {
+                    if terminal_error(&error) || !policy.enabled() {
+                        break;
+                    }
+                    if !wait_for_retry(&inner, policy, attempt).await {
+                        break;
+                    }
+                    attempt = attempt.saturating_add(1);
+                    continue;
                 }
-                if !wait_for_retry(&inner, policy, attempt).await {
-                    break;
-                }
-                attempt = attempt.saturating_add(1);
-                continue;
-            }
+            },
         };
 
         let mut reached_live = false;
@@ -47,6 +52,7 @@ pub(crate) async fn run(inner: Arc<ConnectionInner>) {
         };
         if reached_live {
             attempt = 0;
+            auth_refresh_attempted = false;
         }
         // Remove generation-owned identity and waiters before exposing the
         // disconnect notification. Event handlers must never observe an old
@@ -61,6 +67,32 @@ pub(crate) async fn run(inner: Arc<ConnectionInner>) {
             break;
         }
         let error = result.expect_err("socket result was checked as non-success");
+        if matches!(error, RealtimeError::AuthenticationExpired) && !auth_refresh_attempted {
+            auth_refresh_attempted = true;
+            if !policy.enabled() {
+                break;
+            }
+            match refresh_access_token(&inner).await {
+                Ok(fresh_token) => {
+                    next_access_token = Some(fresh_token);
+                    if !wait_for_retry(&inner, policy, attempt).await {
+                        break;
+                    }
+                    attempt = attempt.saturating_add(1);
+                    continue;
+                }
+                Err(refresh_error) => {
+                    if terminal_error(&refresh_error) {
+                        break;
+                    }
+                    if !wait_for_retry(&inner, policy, attempt).await {
+                        break;
+                    }
+                    attempt = attempt.saturating_add(1);
+                    continue;
+                }
+            }
+        }
         if terminal_error(&error) || !policy.enabled() {
             break;
         }
@@ -110,6 +142,20 @@ async fn load_access_token(
     }
     tokio::select! {
         result = inner.provider.access_token() => result,
+        _changed = stop.changed() => Err(RealtimeError::Closed),
+    }
+}
+
+/// Refreshes the access lease via the provider's out-of-band refresh flow.
+async fn refresh_access_token(
+    inner: &Arc<ConnectionInner>,
+) -> Result<crate::AccessToken, RealtimeError> {
+    let mut stop = inner.stop_tx.subscribe();
+    if is_stopped(inner) {
+        return Err(RealtimeError::Closed);
+    }
+    tokio::select! {
+        result = inner.provider.refresh_access_token() => result,
         _changed = stop.changed() => Err(RealtimeError::Closed),
     }
 }
