@@ -269,9 +269,9 @@ impl Client {
         *current = None;
 
         let provider = provider(self.inner.api.clone());
-        let connection = match connector {
+        let (connection, event_rx) = match connector {
             Some(connector) => {
-                ControlConnection::connect_with_connector(
+                ControlConnection::connect_with_connector_and_events(
                     provider,
                     self.inner.card.clone(),
                     self.inner.realtime_config,
@@ -280,7 +280,7 @@ impl Client {
                 .await?
             }
             None => {
-                ControlConnection::connect(
+                ControlConnection::connect_and_events(
                     provider,
                     self.inner.card.clone(),
                     self.inner.realtime_config,
@@ -300,8 +300,7 @@ impl Client {
         if let Ok(mut state) = self.inner.state.write() {
             *state = Some(connection.state());
         }
-        self.spawn_event_relay(connection.subscribe_events(), generation)
-            .await;
+        self.spawn_event_relay(event_rx, generation).await;
         *current = Some(connection.clone());
         Ok(connection)
     }
@@ -327,7 +326,9 @@ impl Client {
         let task = tokio::spawn(async move {
             crate::events::relay_realtime_events(weak, receiver, sender, generation).await;
         });
-        self.inner.tasks.lock().await.push(task);
+        let mut tasks = self.inner.tasks.lock().await;
+        tasks.retain(|existing| !existing.is_finished());
+        tasks.push(task);
     }
 
     /// Stops the current UDP worker only when it belongs to an expected

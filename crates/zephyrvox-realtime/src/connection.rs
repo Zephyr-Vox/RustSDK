@@ -71,6 +71,22 @@ impl ControlConnection {
         Self::connect_with_connector(provider, card, config, connector).await
     }
 
+    /// Connects using the production connector and returns an event receiver
+    /// subscribed before the background task starts, avoiding any startup
+    /// event race.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same provider or configuration errors as [`Self::connect`].
+    pub async fn connect_and_events(
+        provider: Arc<dyn SnapshotProvider>,
+        card: ServerCard,
+        config: RealtimeConfig,
+    ) -> Result<(Self, broadcast::Receiver<ClientEvent>), RealtimeError> {
+        let connector = Arc::new(crate::TokioTungsteniteConnector::new(card.clone()));
+        Self::connect_with_connector_and_events(provider, card, config, connector).await
+    }
+
     /// Connects with a caller-provided transport factory.
     ///
     /// This is the supported seam for deterministic fake WebSocket sessions,
@@ -88,11 +104,29 @@ impl ControlConnection {
         config: RealtimeConfig,
         connector: Arc<dyn WebSocketConnector>,
     ) -> Result<Self, RealtimeError> {
+        let (connection, _events) =
+            Self::connect_with_connector_and_events(provider, card, config, connector).await?;
+        Ok(connection)
+    }
+
+    /// Connects with a caller-provided transport factory and returns an event
+    /// receiver subscribed before the background connection task is spawned.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same provider or configuration errors as
+    /// [`Self::connect_with_connector`].
+    pub async fn connect_with_connector_and_events(
+        provider: Arc<dyn SnapshotProvider>,
+        card: ServerCard,
+        config: RealtimeConfig,
+        connector: Arc<dyn WebSocketConnector>,
+    ) -> Result<(Self, broadcast::Receiver<ClientEvent>), RealtimeError> {
         let snapshot = provider.snapshot().await?;
         let websocket_url = websocket_url(&card)?;
         let state = StateStore::from_snapshot(snapshot);
         let (status_tx, _) = watch::channel(ConnectionStatus::Disconnected);
-        let (event_tx, _) = broadcast::channel(256);
+        let (event_tx, event_rx) = broadcast::channel(256);
         let (stop_tx, _) = watch::channel(false);
         let inner = Arc::new(ConnectionInner {
             provider,
@@ -111,7 +145,7 @@ impl ControlConnection {
             access_expires_at: AtomicI64::new(0),
         });
         tokio::spawn(engine::run(Arc::clone(&inner)));
-        Ok(Self { inner })
+        Ok((Self { inner }, event_rx))
     }
 
     /// Returns the atomic state store shared by all clones of this handle.
