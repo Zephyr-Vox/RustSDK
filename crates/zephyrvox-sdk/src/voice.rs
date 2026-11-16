@@ -30,6 +30,7 @@ pub struct VoiceSession {
 pub(crate) struct VoiceSessionInner {
     pub(crate) channel_id: Snowflake,
     pub(crate) codec: CodecCapability,
+    pub(crate) expires_at: i64,
     pub(crate) transport: UdpVoiceSession,
     pub(crate) api: ApiClient,
     pub(crate) control: ControlConnection,
@@ -46,6 +47,8 @@ pub(crate) struct VoiceSessionParts {
     pub(crate) channel_id: Snowflake,
     /// Metadata capability used by the host decoder.
     pub(crate) codec: CodecCapability,
+    /// Negotiated Unix-millisecond session expiry.
+    pub(crate) expires_at: i64,
     /// Started low-level UDP worker.
     pub(crate) transport: UdpVoiceSession,
     /// HTTP client used for the eventual leave mutation.
@@ -67,6 +70,7 @@ impl VoiceSession {
             inner: Arc::new(VoiceSessionInner {
                 channel_id: parts.channel_id,
                 codec: parts.codec,
+                expires_at: parts.expires_at,
                 transport: parts.transport,
                 api: parts.api,
                 control: parts.control,
@@ -106,7 +110,7 @@ impl VoiceSession {
 
     /// Returns the advertised Unix-millisecond session expiry.
     pub fn expires_at(&self) -> i64 {
-        self.inner.transport.expires_at()
+        self.inner.expires_at
     }
 
     /// Returns the control-connection generation that owns this session.

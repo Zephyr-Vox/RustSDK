@@ -7,7 +7,9 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use zephyrvox_http::{RequestOptions, VoiceJoinRequest};
 use zephyrvox_realtime::ConnectionStatus;
 use zephyrvox_types::Snowflake;
-use zephyrvox_voice::{SessionKey, VoiceSession as UdpVoiceSession, VoiceSessionConfig};
+use zephyrvox_voice::{
+    SessionKey, VoiceSession as UdpVoiceSession, VoiceSessionConfig, VoiceStatus,
+};
 
 use crate::{Client, ClientEvent, SdkError, VoiceEvent, VoiceSession, voice::VoiceSessionParts};
 
@@ -82,28 +84,55 @@ impl Client {
             negotiated.created,
             negotiated.key.as_deref(),
         )?;
-        // A reused session can be represented by a join response without an
-        // inline key. Preserve a clone while replacing a local transport: the
-        // old worker removes its session key when it terminates, even when the
-        // new worker uses the same server session identity.
-        let cached_reuse_key =
-            if negotiated.encrypted && !negotiated.created && negotiated.key.is_none() {
-                self.inner.key_cache.get(negotiated.session_id)
-            } else {
-                None
-            };
-        let config = VoiceSessionConfig::new_with_protocol_version(
-            metadata.voice_endpoint.clone(),
-            negotiated.session_id,
-            negotiated.protocol_version,
-            negotiated.encrypted,
-            negotiated.max_payload,
-            negotiated.expires_at,
-            key,
-        )?
-        .with_stream_types(metadata.voice_stream_types.iter().map(|stream| stream.id))?;
-        let transport =
-            UdpVoiceSession::connect_with_key_cache(config, self.inner.key_cache.clone()).await?;
+        // When CommunityServer reuses an existing UDP session (e.g. channel move
+        // on the same control connection), we MUST keep the live UDP worker and
+        // its monotonic transport sequence intact. Starting a new worker for the
+        // same (session_id, master_key) would reset transport_sequence to 1,
+        // causing catastrophic AES-256-GCM nonce reuse and server replay drops.
+        let reused_transport = if !negotiated.created {
+            let current_voice = self.inner.voice.lock().await.clone();
+            current_voice.and_then(|existing| {
+                let same_transport = existing.session_id() == negotiated.session_id
+                    && existing.encrypted() == negotiated.encrypted
+                    && existing.max_payload() == negotiated.max_payload
+                    && existing.inner.transport.endpoint() == &metadata.voice_endpoint
+                    && existing.status() == VoiceStatus::Active;
+                same_transport.then(|| existing.inner.transport.clone())
+            })
+        } else {
+            None
+        };
+        let reusing_live_transport = reused_transport.is_some();
+        let transport = match reused_transport {
+            Some(existing_transport) => {
+                // Still validate negotiated protocol version / limits via config.
+                let _ = VoiceSessionConfig::new_with_protocol_version(
+                    metadata.voice_endpoint.clone(),
+                    negotiated.session_id,
+                    negotiated.protocol_version,
+                    negotiated.encrypted,
+                    negotiated.max_payload,
+                    negotiated.expires_at,
+                    None,
+                )?
+                .with_stream_types(metadata.voice_stream_types.iter().map(|stream| stream.id))?;
+                existing_transport
+            }
+            None => {
+                let config = VoiceSessionConfig::new_with_protocol_version(
+                    metadata.voice_endpoint.clone(),
+                    negotiated.session_id,
+                    negotiated.protocol_version,
+                    negotiated.encrypted,
+                    negotiated.max_payload,
+                    negotiated.expires_at,
+                    key,
+                )?
+                .with_stream_types(metadata.voice_stream_types.iter().map(|stream| stream.id))?;
+                UdpVoiceSession::connect_with_key_cache(config, self.inner.key_cache.clone())
+                    .await?
+            }
+        };
         if self.inner.stopped.load(Ordering::Acquire)
             || self.inner.connection_generation.load(Ordering::Acquire) != connection_generation
             || control.id() != Some(control_id)
@@ -124,6 +153,7 @@ impl Client {
         let session = VoiceSession::new(VoiceSessionParts {
             channel_id,
             codec,
+            expires_at: negotiated.expires_at,
             transport,
             api: self.inner.api.clone(),
             control,
@@ -132,11 +162,10 @@ impl Client {
             key_cache: self.inner.key_cache.clone(),
         });
         let previous = self.inner.voice.lock().await.replace(session.clone());
-        if let Some(previous) = previous {
+        if let Some(previous) = previous
+            && !reusing_live_transport
+        {
             let _ = previous.close_transport().await;
-        }
-        if let Some(key) = cached_reuse_key {
-            self.inner.key_cache.insert(session.session_id(), key);
         }
         if let Ok(mut intent) = self.inner.voice_intent.lock() {
             *intent = self.auto_rejoin_voice().then_some(VoiceIntent {

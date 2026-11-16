@@ -137,7 +137,7 @@ async fn facade_binds_voice_to_metadata_and_receives_media() {
         .await
         .unwrap();
     assert_eq!(replaced.session_id(), voice.session_id());
-    assert!(voice.status().is_terminal());
+    assert_eq!(voice.status(), VoiceStatus::Active);
     let replaced_again = client
         .join_voice(
             zephyrvox_sdk::Snowflake::new(10).unwrap(),

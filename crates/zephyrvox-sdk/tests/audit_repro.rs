@@ -1,7 +1,7 @@
 mod support;
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -9,13 +9,20 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use tokio::sync::{Mutex, mpsc};
+use tokio::{
+    net::UdpSocket,
+    sync::{Mutex, mpsc},
+};
 use zephyrvox_sdk::{
     ApiClient, Client, ClientConfig, HttpError, HttpRequest, HttpResponse, HttpTransport,
-    LoginRequest, ReconnectPolicy, WebSocketConnector, WebSocketMessage, WebSocketSession,
+    LoginRequest, PacketCodec, ReconnectPolicy, SessionKey, Snowflake, StreamTypeId, VoiceEndpoint,
+    VoiceJoinRequest, VoiceSessionConfig, VoiceSessionId, WebSocketConnector, WebSocketMessage,
+    WebSocketSession,
 };
 
-use support::{FakeConnector, card, envelope, login, snapshot, websocket_pair};
+use support::{
+    FakeConnector, QueueHttp, card, envelope, login, metadata, snapshot, voice_join, websocket_pair,
+};
 
 async fn send_ready(
     sender: &mpsc::Sender<WebSocketMessage>,
@@ -48,6 +55,146 @@ async fn send_sync_complete(sender: &mpsc::Sender<WebSocketMessage>, cursor: &st
         ))
         .await
         .unwrap();
+}
+
+/// P0-2: Moving voice channels reuses the same server UDP session (created=false,
+/// same session_id & key). SDK MUST NOT reset transport_sequence to 1 (AES-GCM
+/// nonce reuse + CommunityServer rxReplay rejection).
+#[tokio::test(flavor = "current_thread")]
+async fn repro_p0_2_voice_session_reuse_must_not_reuse_gcm_nonce_or_reset_seq() {
+    let voice_socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let voice_port = voice_socket.local_addr().unwrap().port();
+
+    let mut moved_join = voice_join("20", true);
+    moved_join["voice"]["created"] = serde_json::Value::Bool(false);
+    moved_join["voice"]["key"] = serde_json::Value::Null;
+
+    let transport = QueueHttp::new([
+        envelope(metadata(voice_port)),
+        envelope(login()),
+        envelope(snapshot()),
+        envelope(voice_join("10", true)),
+        envelope(moved_join),
+        HttpResponse::empty(204),
+    ]);
+    let card = card();
+    let api = ApiClient::with_memory_transport(card.clone(), Arc::new(transport)).unwrap();
+    let client = Client::with_api_client(ClientConfig::new(card), api).unwrap();
+    client.discover().await.unwrap();
+    client
+        .login(LoginRequest {
+            username: "owner".to_owned(),
+            password: "password".to_owned(),
+            device_id: "test".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let (session, server_tx, mut server_rx) = websocket_pair();
+    let connector = FakeConnector::default();
+    connector.push(session).await;
+    let control = client
+        .connect_with_connector(Arc::new(connector))
+        .await
+        .unwrap();
+    send_ready(&server_tx, "11", 4_102_444_800_000).await;
+    let _ = server_rx.recv().await.unwrap();
+    send_sync_complete(&server_tx, "cursor-0").await;
+    control.wait_until_live().await.unwrap();
+
+    let server_codec = PacketCodec::from_config(
+        &VoiceSessionConfig::new_with_protocol_version(
+            VoiceEndpoint {
+                host: "127.0.0.1".to_owned(),
+                port: voice_port,
+            },
+            VoiceSessionId::parse_hex("00000000000000000000000000000022").unwrap(),
+            1,
+            true,
+            100,
+            4_102_444_800_000,
+            Some(SessionKey::from_bytes([7_u8; 32])),
+        )
+        .unwrap()
+        .with_stream_types([StreamTypeId::new(1)])
+        .unwrap(),
+        None,
+    )
+    .unwrap();
+
+    let mut seen_seqs = HashSet::new();
+    let mut high_water = 0_u64;
+    let mut buf = [0_u8; 1200];
+
+    // Join channel 10 and send media -> consumes seq 1 (heartbeat) and seq 2 (media).
+    let voice1 = client
+        .join_voice(Snowflake::new(10).unwrap(), VoiceJoinRequest::default())
+        .await
+        .unwrap();
+    let (len, _) = tokio::time::timeout(Duration::from_secs(1), voice_socket.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let pkt1 = server_codec.decode_client(&buf[..len]).unwrap();
+    assert!(seen_seqs.insert(pkt1.transport_seq));
+    high_water = high_water.max(pkt1.transport_seq);
+
+    voice1
+        .send_encoded(StreamTypeId::new(1), b"frame-1")
+        .await
+        .unwrap();
+    let (len, _) = tokio::time::timeout(Duration::from_secs(1), voice_socket.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let pkt2 = server_codec.decode_client(&buf[..len]).unwrap();
+    assert!(seen_seqs.insert(pkt2.transport_seq));
+    high_water = high_water.max(pkt2.transport_seq);
+
+    // Move to channel 20 reusing the exact same server UDP session!
+    let voice2 = client
+        .join_voice(
+            Snowflake::new(20).unwrap(),
+            VoiceJoinRequest {
+                expected_voice_session_id: Some(voice1.session_id()),
+                ..VoiceJoinRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(voice2.channel_id(), Snowflake::new(20).unwrap());
+    assert_eq!(voice2.session_id(), voice1.session_id());
+
+    voice2
+        .send_encoded(StreamTypeId::new(1), b"frame-2")
+        .await
+        .unwrap();
+
+    // Drain every packet sent after the move and verify NO sequence/nonce was reused!
+    let mut saw_frame_2 = false;
+    while let Ok(Ok((len, _))) =
+        tokio::time::timeout(Duration::from_millis(100), voice_socket.recv_from(&mut buf)).await
+    {
+        let pkt = server_codec.decode_client(&buf[..len]).unwrap();
+        assert!(
+            seen_seqs.insert(pkt.transport_seq),
+            "CRITICAL AES-GCM NONCE REUSE: transport_seq={} was already used under the same session key!",
+            pkt.transport_seq
+        );
+        assert!(
+            pkt.transport_seq > high_water,
+            "CommunityServer replay window drops seq={} <= high_water={}",
+            pkt.transport_seq,
+            high_water
+        );
+        high_water = pkt.transport_seq;
+        if pkt.payload.as_ref() == b"frame-2" {
+            saw_frame_2 = true;
+        }
+    }
+    assert!(saw_frame_2, "frame-2 must be delivered after channel move");
+
+    client.shutdown().await.unwrap();
 }
 
 /// P0-4: Client must automatically refresh & send auth.update before access_expires_at,
