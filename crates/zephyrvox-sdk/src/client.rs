@@ -331,6 +331,92 @@ impl Client {
         tasks.push(task);
     }
 
+    /// Reconciles local voice transport and rejoin intent after the facade
+    /// event relay lagged and may have missed a control-plane teardown event.
+    pub(crate) async fn reconcile_voice_after_lag(&self, generation: u64) -> Result<(), SdkError> {
+        let control = self.control_connection().await;
+        match control.as_ref().map(ControlConnection::status) {
+            Some(ConnectionStatus::Closed) | None => {
+                self.clear_voice_intent();
+                return self.stop_voice_transport_for(Some(generation)).await;
+            }
+            Some(ConnectionStatus::Reconnecting | ConnectionStatus::Disconnected) => {
+                return self.stop_voice_transport_for(Some(generation)).await;
+            }
+            _ => {}
+        }
+        if let Some(state_rx) = self.state() {
+            let state = state_rx.borrow().clone();
+            if state.self_user.voice_authority.is_none() {
+                self.clear_voice_intent();
+                return self.stop_voice_transport_for(Some(generation)).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies an authoritative voice state-event teardown to the matching
+    /// local voice session and remembered rejoin intent.
+    pub(crate) async fn apply_voice_state_action(
+        &self,
+        generation: u64,
+        action: crate::events::VoiceStateAction,
+    ) -> Result<(), SdkError> {
+        let _voice_gate = self.inner.voice_gate.lock().await;
+        match action {
+            crate::events::VoiceStateAction::RevokeOrClear {
+                session_id,
+                revocation,
+            } => {
+                if let Ok(mut intent) = self.inner.voice_intent.lock() {
+                    let matches_intent = match (intent.as_ref(), session_id) {
+                        (Some(current), Some(target)) => current.session_id == target,
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    };
+                    if matches_intent {
+                        *intent = None;
+                    }
+                }
+                let session = {
+                    let mut voice = self.inner.voice.lock().await;
+                    let matches_session = voice.as_ref().is_some_and(|current| {
+                        current.connection_generation() == generation
+                            && session_id.is_none_or(|target| current.session_id() == target)
+                    });
+                    if matches_session { voice.take() } else { None }
+                };
+                match (session, revocation) {
+                    (Some(session), Some(reason)) => session.revoke_transport(reason).await,
+                    (Some(session), None) => session.close_transport().await,
+                    (None, _) => Ok(()),
+                }
+            }
+            crate::events::VoiceStateAction::ChannelDeleted { channel_id } => {
+                if let Ok(mut intent) = self.inner.voice_intent.lock() {
+                    if intent
+                        .as_ref()
+                        .is_some_and(|current| current.channel_id == channel_id)
+                    {
+                        *intent = None;
+                    }
+                }
+                let session = {
+                    let mut voice = self.inner.voice.lock().await;
+                    let matches_session = voice.as_ref().is_some_and(|current| {
+                        current.connection_generation() == generation
+                            && current.channel_id() == channel_id
+                    });
+                    if matches_session { voice.take() } else { None }
+                };
+                match session {
+                    Some(session) => session.close_transport().await,
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+
     /// Stops the current UDP worker only when it belongs to an expected
     /// control-connection generation.
     pub(crate) async fn stop_voice_transport_for(

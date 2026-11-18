@@ -10,7 +10,9 @@ use tokio::sync::{Mutex, broadcast, watch};
 use zephyrvox_http::{ApiClient, RequestOptions, VoiceLeaveRequest};
 use zephyrvox_realtime::ControlConnection;
 use zephyrvox_types::{CodecCapability, InboundMedia, OutboundMedia, Snowflake, VoiceSessionId};
-use zephyrvox_voice::{SessionKeyCache, VoiceSession as UdpVoiceSession, VoiceStatus};
+use zephyrvox_voice::{
+    RevocationReason, SessionKeyCache, VoiceSession as UdpVoiceSession, VoiceStatus,
+};
 
 use crate::{SdkError, voice_api::VoiceIntent};
 
@@ -204,6 +206,14 @@ impl VoiceSession {
     /// without clearing an explicitly opted-in reconnect intent.
     pub(crate) async fn close_transport(&self) -> Result<(), SdkError> {
         self.stop_transport().await
+    }
+
+    /// Stops the UDP worker due to server-side revocation and removes its key.
+    pub(crate) async fn revoke_transport(&self, reason: RevocationReason) -> Result<(), SdkError> {
+        let _guard = self.inner.teardown_lock.lock().await;
+        let result = self.inner.transport.revoke(reason).await;
+        self.inner.key_cache.remove(self.session_id());
+        result.map_err(Into::into)
     }
 
     /// Stops the worker and clears the local encrypted key after serialization

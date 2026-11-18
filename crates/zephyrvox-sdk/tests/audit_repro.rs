@@ -16,8 +16,8 @@ use tokio::{
 use zephyrvox_sdk::{
     ApiClient, Client, ClientConfig, HttpError, HttpRequest, HttpResponse, HttpTransport,
     LoginRequest, PacketCodec, ReconnectPolicy, SessionKey, Snowflake, StreamTypeId, VoiceEndpoint,
-    VoiceJoinRequest, VoiceSessionConfig, VoiceSessionId, WebSocketConnector, WebSocketMessage,
-    WebSocketSession,
+    VoiceJoinRequest, VoiceSessionConfig, VoiceSessionId, VoiceStatus, WebSocketConnector,
+    WebSocketMessage, WebSocketSession,
 };
 
 use support::{
@@ -413,6 +413,165 @@ async fn repro_p0_4_ws_recovers_from_4001_by_refreshing_access_token() {
     assert_eq!(
         seen_tokens.lock().await.as_slice(),
         &["access-token".to_owned(), "refreshed-access-2".to_owned()]
+    );
+
+    client.shutdown().await.unwrap();
+}
+
+/// P1-8: When CommunityServer revokes voice authority via WS events
+/// (voice.revoked + voice.authority.updated { authority: null }), local UDP
+/// session must stop AND voice_intent must be cleared so auto_rejoin_voice
+/// does NOT rejoin a kicked/revoked channel after reconnect.
+#[tokio::test(flavor = "current_thread")]
+async fn repro_p1_8_voice_revoked_event_stops_udp_and_clears_rejoin_intent() {
+    let voice_socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let voice_port = voice_socket.local_addr().unwrap().port();
+    let join_count = Arc::new(AtomicUsize::new(0));
+    let join_count_cb = Arc::clone(&join_count);
+
+    #[derive(Clone)]
+    struct CountingHttp {
+        voice_port: u16,
+        join_count: Arc<AtomicUsize>,
+    }
+    impl HttpTransport for CountingHttp {
+        fn send(
+            &self,
+            request: HttpRequest,
+        ) -> zephyrvox_sdk::http::BoxFuture<'_, Result<HttpResponse, HttpError>> {
+            let path = request.url().path().to_owned();
+            let voice_port = self.voice_port;
+            let join_count = Arc::clone(&self.join_count);
+            Box::pin(async move {
+                match path.as_str() {
+                    "/api/v0/metadata" => Ok(envelope(metadata(voice_port))),
+                    "/api/v0/auth/login" => Ok(envelope(login())),
+                    "/api/v0/state/snapshot" => Ok(envelope(snapshot())),
+                    "/api/v0/channels/10/join" => {
+                        join_count.fetch_add(1, Ordering::SeqCst);
+                        Ok(envelope(voice_join("10", true)))
+                    }
+                    other => panic!("unexpected path {other}"),
+                }
+            })
+        }
+    }
+
+    let card = card();
+    let api = ApiClient::with_memory_transport(
+        card.clone(),
+        Arc::new(CountingHttp {
+            voice_port,
+            join_count: join_count_cb,
+        }),
+    )
+    .unwrap();
+    let client = Client::with_api_client(
+        ClientConfig::new(card)
+            .with_auto_rejoin_voice(true)
+            .with_reconnect_policy(
+                ReconnectPolicy::new(
+                    Duration::from_millis(1),
+                    Duration::from_millis(1),
+                    Duration::ZERO,
+                )
+                .unwrap()
+                .with_maximum_attempts(Some(2)),
+            ),
+        api,
+    )
+    .unwrap();
+    client.discover().await.unwrap();
+    client
+        .login(LoginRequest {
+            username: "owner".to_owned(),
+            password: "password".to_owned(),
+            device_id: "test".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let (s1, tx1, mut rx1) = websocket_pair();
+    let (s2, tx2, mut rx2) = websocket_pair();
+    let connector = FakeConnector::default();
+    connector.push(s1).await;
+    connector.push(s2).await;
+    let control = client
+        .connect_with_connector(Arc::new(connector))
+        .await
+        .unwrap();
+    send_ready(&tx1, "11", 4_102_444_800_000).await;
+    let _ = rx1.recv().await.unwrap();
+    send_sync_complete(&tx1, "cursor-0").await;
+    control.wait_until_live().await.unwrap();
+
+    let voice = client
+        .join_voice(Snowflake::new(10).unwrap(), VoiceJoinRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(voice.status(), VoiceStatus::Active);
+
+    // Server sends voice.revoked + voice.authority.updated(null) (no UDP revocation packet).
+    tx1.send(WebSocketMessage::Text(
+        serde_json::json!({
+            "type": "state.event",
+            "geid": "1",
+            "cursor": "cursor-1",
+            "class": "state",
+            "scope": {"type": "server"},
+            "event_type": "voice.revoked",
+            "server_time": 1700000000001_i64,
+            "data": {
+                "voice_session_id": "00000000000000000000000000000022",
+                "channel_id": "10",
+                "reason": "kicked"
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    tx1.send(WebSocketMessage::Text(
+        serde_json::json!({
+            "type": "state.event",
+            "geid": "2",
+            "cursor": "cursor-2",
+            "class": "state",
+            "scope": {"type": "server"},
+            "event_type": "voice.authority.updated",
+            "server_time": 1700000000002_i64,
+            "data": {
+                "authority": null,
+                "previous_voice_session_id": "00000000000000000000000000000022",
+                "reason": "kicked"
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+
+    // Local UDP session MUST stop!
+    tokio::time::timeout(Duration::from_millis(300), voice.wait_until_stopped())
+        .await
+        .expect("voice.revoked + voice.authority.updated(null) did NOT stop local UDP voice session!");
+    assert!(client.voice_session().await.is_none());
+
+    // Now simulate an ordinary reconnect -> MUST NOT rejoin the kicked channel!
+    send_ready(&tx2, "22", 4_102_444_800_000).await;
+    tx1.send(WebSocketMessage::Close(Some("network reset".to_owned())))
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), rx2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    send_sync_complete(&tx2, "cursor-2").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        join_count.load(Ordering::SeqCst),
+        1,
+        "auto_rejoin_voice rejoined a channel after voice.revoked!"
     );
 
     client.shutdown().await.unwrap();

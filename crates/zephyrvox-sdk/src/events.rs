@@ -5,7 +5,10 @@ use std::sync::Weak;
 use tokio::sync::broadcast;
 
 use zephyrvox_realtime::{ClientEvent as RealtimeClientEvent, ConnectionStatus};
-use zephyrvox_types::{ControlConnectionId, StateEvent, VoiceAuthority, VoiceSessionId};
+use zephyrvox_types::{
+    ControlConnectionId, Snowflake, StateEvent, VoiceAuthority, VoiceSessionId,
+};
+use zephyrvox_voice::RevocationReason;
 
 use crate::{Client, client::ClientInner};
 
@@ -154,10 +157,17 @@ pub(crate) async fn relay_realtime_events(
                 let _ = sender.send(ClientEvent::Error {
                     message: format!("realtime event relay lagged by {missed} events"),
                 });
+                let client = Client { inner };
+                if let Err(error) = client.reconcile_voice_after_lag(generation).await {
+                    let _ = sender.send(ClientEvent::Error {
+                        message: error.to_string(),
+                    });
+                }
                 continue;
             }
             Err(broadcast::error::RecvError::Closed) => break,
         };
+        let voice_state_action = classify_voice_state_event(&event);
         let stop_voice = matches!(
             &event,
             RealtimeClientEvent::VoiceLost { .. }
@@ -193,6 +203,16 @@ pub(crate) async fn relay_realtime_events(
         if clear_voice_intent {
             client.clear_voice_intent();
         }
+        if let Some(action) = voice_state_action {
+            if let Err(error) = client
+                .apply_voice_state_action(generation, action)
+                .await
+            {
+                let _ = sender.send(ClientEvent::Error {
+                    message: error.to_string(),
+                });
+            }
+        }
         if stop_voice {
             if let Err(error) = client.stop_voice_transport_for(Some(generation)).await {
                 let _ = sender.send(ClientEvent::Error {
@@ -207,5 +227,83 @@ pub(crate) async fn relay_realtime_events(
                 });
             }
         }
+    }
+}
+
+/// Action required on the local voice session when an authoritative realtime
+/// state event reports revocation, disconnect, channel deletion, or authority
+/// clearance.
+pub(crate) enum VoiceStateAction {
+    /// Stop local transport if its session matches `session_id` (or any when
+    /// `None`) with an optional revocation reason, and clear rejoin intent.
+    RevokeOrClear {
+        session_id: Option<VoiceSessionId>,
+        revocation: Option<RevocationReason>,
+    },
+    /// Stop local transport if its channel matches `channel_id` and clear
+    /// rejoin intent.
+    ChannelDeleted { channel_id: Snowflake },
+}
+
+fn classify_voice_state_event(event: &RealtimeClientEvent) -> Option<VoiceStateAction> {
+    let RealtimeClientEvent::State(state_event) = event else {
+        return None;
+    };
+    match state_event.event_type.as_str() {
+        "voice.revoked" => {
+            let session_id = state_event
+                .data
+                .get("voice_session_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| VoiceSessionId::parse_hex(s).ok());
+            let reason = match state_event.data.get("reason").and_then(|v| v.as_str()) {
+                Some("session_replaced") => RevocationReason::Replaced,
+                _ => RevocationReason::Revoked,
+            };
+            Some(VoiceStateAction::RevokeOrClear {
+                session_id,
+                revocation: Some(reason),
+            })
+        }
+        "voice.disconnected" => {
+            let session_id = state_event
+                .data
+                .get("voice_session_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| VoiceSessionId::parse_hex(s).ok());
+            Some(VoiceStateAction::RevokeOrClear {
+                session_id,
+                revocation: None,
+            })
+        }
+        "voice.authority.updated" => {
+            let has_authority = state_event
+                .data
+                .get("authority")
+                .is_some_and(|v| !v.is_null());
+            if has_authority {
+                return None;
+            }
+            let previous_session_id = state_event
+                .data
+                .get("previous_voice_session_id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| VoiceSessionId::parse_hex(s).ok());
+            Some(VoiceStateAction::RevokeOrClear {
+                session_id: previous_session_id,
+                revocation: None,
+            })
+        }
+        "channel.deleted" => {
+            let channel_id = state_event
+                .data
+                .get("entity_id")
+                .or_else(|| state_event.data.get("channel_id"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<Snowflake>().ok())
+                .or(state_event.scope.id)?;
+            Some(VoiceStateAction::ChannelDeleted { channel_id })
+        }
+        _ => None,
     }
 }
