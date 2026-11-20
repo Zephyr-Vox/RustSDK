@@ -168,6 +168,10 @@ pub(crate) async fn relay_realtime_events(
             Err(broadcast::error::RecvError::Closed) => break,
         };
         let voice_state_action = classify_voice_state_event(&event);
+        let voice_lost_authority = match &event {
+            RealtimeClientEvent::VoiceLost { authority } => Some(authority.clone()),
+            _ => None,
+        };
         let stop_voice = matches!(
             &event,
             RealtimeClientEvent::VoiceLost { .. }
@@ -179,10 +183,9 @@ pub(crate) async fn relay_realtime_events(
         // Ordinary disconnects first enter Reconnecting and retain opt-in
         // intent. A terminal Closed status covers explicit close, auth
         // revocation, and exhausted retries, so it must discard that intent.
-        let clear_voice_intent = matches!(
+        let closed_connection = matches!(
             &event,
-            RealtimeClientEvent::VoiceLost { .. }
-                | RealtimeClientEvent::StatusChanged(ConnectionStatus::Closed)
+            RealtimeClientEvent::StatusChanged(ConnectionStatus::Closed)
         );
         let rejoin_voice = matches!(
             &event,
@@ -200,8 +203,22 @@ pub(crate) async fn relay_realtime_events(
             continue;
         }
         let client = Client { inner };
-        if clear_voice_intent {
+        if closed_connection {
             client.clear_voice_intent();
+        }
+        if let Some(authority) = voice_lost_authority {
+            // Only clear auto-rejoin intent if the lost authority belonged to
+            // the currently active control connection (a live revocation or
+            // removal). When a reconnecting socket fetches a replacement
+            // snapshot after an ordinary disconnect, the old WS's authority
+            // is expected to be absent and must not erase opt-in rejoin intent.
+            let current_control_id = client
+                .control_connection()
+                .await
+                .and_then(|control| control.id());
+            if current_control_id == Some(authority.control_connection_id) {
+                client.clear_voice_intent();
+            }
         }
         if let Some(action) = voice_state_action {
             if let Err(error) = client

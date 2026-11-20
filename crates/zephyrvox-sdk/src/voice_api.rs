@@ -168,9 +168,16 @@ impl Client {
             let _ = previous.close_transport().await;
         }
         if let Ok(mut intent) = self.inner.voice_intent.lock() {
+            // Rejoin after an ordinary WS disconnect always creates a fresh
+            // server voice session because the old WS teardown removed the
+            // prior authority. Never replay a stale expected_voice_session_id
+            // or force_new flag.
+            let mut rejoin_request = voice_intent;
+            rejoin_request.expected_voice_session_id = None;
+            rejoin_request.force_new = false;
             *intent = self.auto_rejoin_voice().then_some(VoiceIntent {
                 channel_id,
-                request: voice_intent,
+                request: rejoin_request,
                 session_id: session.session_id(),
             });
         }

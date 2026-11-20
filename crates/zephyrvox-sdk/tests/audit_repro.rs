@@ -14,10 +14,10 @@ use tokio::{
     sync::{Mutex, mpsc},
 };
 use zephyrvox_sdk::{
-    ApiClient, Client, ClientConfig, HttpError, HttpRequest, HttpResponse, HttpTransport,
-    LoginRequest, PacketCodec, ReconnectPolicy, SessionKey, Snowflake, StreamTypeId, VoiceEndpoint,
-    VoiceJoinRequest, VoiceSessionConfig, VoiceSessionId, VoiceStatus, WebSocketConnector,
-    WebSocketMessage, WebSocketSession,
+    ApiClient, Client, ClientConfig, ClientEvent, HttpError, HttpRequest, HttpResponse,
+    HttpTransport, LoginRequest, PacketCodec, ReconnectPolicy, SessionKey, Snowflake, StreamTypeId,
+    VoiceEndpoint, VoiceJoinRequest, VoiceSessionConfig, VoiceSessionId, VoiceStatus,
+    WebSocketConnector, WebSocketMessage, WebSocketSession,
 };
 
 use support::{
@@ -574,5 +574,268 @@ async fn repro_p1_8_voice_revoked_event_stops_udp_and_clears_rejoin_intent() {
         "auto_rejoin_voice rejoined a channel after voice.revoked!"
     );
 
+    client.shutdown().await.unwrap();
+}
+
+/// P1-10: After a channel switch that supplied expected_voice_session_id,
+/// auto_rejoin_voice must NOT replay the stale expected_voice_session_id after
+/// reconnect (CommunityServer rejects stale expected_voice_session_id with 409).
+#[tokio::test(flavor = "current_thread")]
+async fn repro_p1_10_auto_rejoin_strips_stale_expected_session_id() {
+    let voice_socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let voice_port = voice_socket.local_addr().unwrap().port();
+    let join_bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let join_bodies_cb = Arc::clone(&join_bodies);
+
+    #[derive(Clone)]
+    struct InspectHttp {
+        voice_port: u16,
+        join_bodies: Arc<Mutex<Vec<serde_json::Value>>>,
+    }
+    impl HttpTransport for InspectHttp {
+        fn send(
+            &self,
+            request: HttpRequest,
+        ) -> zephyrvox_sdk::http::BoxFuture<'_, Result<HttpResponse, HttpError>> {
+            let path = request.url().path().to_owned();
+            let body = request.body().cloned();
+            let voice_port = self.voice_port;
+            let join_bodies = Arc::clone(&self.join_bodies);
+            Box::pin(async move {
+                match path.as_str() {
+                    "/api/v0/metadata" => Ok(envelope(metadata(voice_port))),
+                    "/api/v0/auth/login" => Ok(envelope(login())),
+                    "/api/v0/state/snapshot" => Ok(envelope(snapshot())),
+                    "/api/v0/channels/10/join" => {
+                        let parsed: serde_json::Value =
+                            serde_json::from_slice(body.as_deref().unwrap()).unwrap();
+                        join_bodies.lock().await.push(parsed);
+                        Ok(envelope(voice_join("10", true)))
+                    }
+                    "/api/v0/channels/20/join" => {
+                        let parsed: serde_json::Value =
+                            serde_json::from_slice(body.as_deref().unwrap()).unwrap();
+                        let count = {
+                            let mut bodies = join_bodies.lock().await;
+                            bodies.push(parsed.clone());
+                            bodies.len()
+                        };
+                        if count == 2 {
+                            // First move: expected_voice_session_id is present; reuse session.
+                            let mut moved = voice_join("20", true);
+                            moved["voice"]["created"] = serde_json::Value::Bool(false);
+                            moved["voice"]["key"] = serde_json::Value::Null;
+                            Ok(envelope(moved))
+                        } else {
+                            // Rejoin after WS disconnect: CommunityServer rejects any
+                            // non-empty expected_voice_session_id with 409 ErrVoiceStale!
+                            if parsed.get("expected_voice_session_id").is_some() {
+                                return Ok(HttpResponse::new(
+                                    409,
+                                    [("content-type".to_owned(), "application/json".to_owned())],
+                                    br#"{"code":5003,"message":"stale voice session"}"#.to_vec(),
+                                ));
+                            }
+                            Ok(envelope(voice_join("20", true)))
+                        }
+                    }
+                    other => panic!("unexpected path {other}"),
+                }
+            })
+        }
+    }
+
+    let card = card();
+    let api = ApiClient::with_memory_transport(
+        card.clone(),
+        Arc::new(InspectHttp {
+            voice_port,
+            join_bodies: join_bodies_cb,
+        }),
+    )
+    .unwrap();
+    let client = Client::with_api_client(
+        ClientConfig::new(card)
+            .with_auto_rejoin_voice(true)
+            .with_reconnect_policy(
+                ReconnectPolicy::new(
+                    Duration::from_millis(1),
+                    Duration::from_millis(1),
+                    Duration::ZERO,
+                )
+                .unwrap()
+                .with_maximum_attempts(Some(2)),
+            ),
+        api,
+    )
+    .unwrap();
+    client.discover().await.unwrap();
+    client
+        .login(LoginRequest {
+            username: "owner".to_owned(),
+            password: "password".to_owned(),
+            device_id: "test".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let (s1, tx1, mut rx1) = websocket_pair();
+    let (s2, tx2, mut rx2) = websocket_pair();
+    let connector = FakeConnector::default();
+    connector.push(s1).await;
+    connector.push(s2).await;
+    let control = client
+        .connect_with_connector(Arc::new(connector))
+        .await
+        .unwrap();
+    send_ready(&tx1, "11", 4_102_444_800_000).await;
+    let _ = rx1.recv().await.unwrap();
+    send_sync_complete(&tx1, "cursor-0").await;
+    control.wait_until_live().await.unwrap();
+
+    let v1 = client
+        .join_voice(Snowflake::new(10).unwrap(), VoiceJoinRequest::default())
+        .await
+        .unwrap();
+    let _v2 = client
+        .join_voice(
+            Snowflake::new(20).unwrap(),
+            VoiceJoinRequest {
+                expected_voice_session_id: Some(v1.session_id()),
+                ..VoiceJoinRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut events = client.events();
+    send_ready(&tx2, "22", 4_102_444_800_000).await;
+    tx1.send(WebSocketMessage::Close(Some("network reset".to_owned())))
+        .await
+        .unwrap();
+    let _ = rx2.recv().await.unwrap();
+    send_sync_complete(&tx2, "cursor-0").await;
+
+    let mut rejoined = false;
+    for _ in 0..32 {
+        if let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(500), events.recv()).await
+        {
+            if let ClientEvent::Voice(zephyrvox_sdk::VoiceEvent::Joined { channel_id, .. }) = event
+            {
+                assert_eq!(channel_id, Snowflake::new(20).unwrap());
+                rejoined = true;
+                break;
+            }
+            if let ClientEvent::Error { message } = event {
+                panic!("auto_rejoin_voice failed with error: {message}");
+            }
+        } else {
+            break;
+        }
+    }
+    assert!(rejoined, "auto_rejoin_voice did not rejoin channel 20");
+    client.shutdown().await.unwrap();
+}
+
+/// P1-10 (part 2): If an ordinary reconnect triggers `sync.required` and the
+/// replacement snapshot no longer has the previous dead WS's voice_authority,
+/// `auto_rejoin_voice` must still preserve intent and rejoin once Live.
+#[tokio::test(flavor = "current_thread")]
+async fn verify_p1_10_auto_rejoin_survives_reconnect_snapshot_replacement() {
+    let voice_socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let voice_port = voice_socket.local_addr().unwrap().port();
+    let mut initial_snap = snapshot();
+    initial_snap["state"]["self"]["voice_authority"] = serde_json::json!({
+        "channel_id": "10",
+        "control_connection_id": "00000000000000000000000000000011",
+        "voice_session_id": "00000000000000000000000000000022",
+        "voice_authority_generation": "1"
+    });
+    let transport = QueueHttp::new([
+        envelope(metadata(voice_port)),
+        envelope(login()),
+        envelope(initial_snap),
+        envelope(voice_join("10", true)),
+        // Replacement snapshot after reconnect (old WS died -> voice_authority is null)
+        envelope(snapshot()),
+        // Auto-rejoin HTTP call
+        envelope(voice_join("10", true)),
+    ]);
+    let card = card();
+    let api = ApiClient::with_memory_transport(card.clone(), Arc::new(transport)).unwrap();
+    let client = Client::with_api_client(
+        ClientConfig::new(card)
+            .with_auto_rejoin_voice(true)
+            .with_reconnect_policy(
+                ReconnectPolicy::new(
+                    Duration::from_millis(1),
+                    Duration::from_millis(1),
+                    Duration::ZERO,
+                )
+                .unwrap()
+                .with_maximum_attempts(Some(2)),
+            ),
+        api,
+    )
+    .unwrap();
+    client.discover().await.unwrap();
+    client
+        .login(LoginRequest {
+            username: "owner".to_owned(),
+            password: "password".to_owned(),
+            device_id: "test".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let (s1, tx1, mut rx1) = websocket_pair();
+    let (s2, tx2, mut rx2) = websocket_pair();
+    let connector = FakeConnector::default();
+    connector.push(s1).await;
+    connector.push(s2).await;
+    let control = client
+        .connect_with_connector(Arc::new(connector))
+        .await
+        .unwrap();
+    send_ready(&tx1, "11", 4_102_444_800_000).await;
+    let _ = rx1.recv().await.unwrap();
+    send_sync_complete(&tx1, "cursor-0").await;
+    control.wait_until_live().await.unwrap();
+
+    client
+        .join_voice(Snowflake::new(10).unwrap(), VoiceJoinRequest::default())
+        .await
+        .unwrap();
+
+    let mut events = client.events();
+    send_ready(&tx2, "22", 4_102_444_800_000).await;
+    tx1.send(WebSocketMessage::Close(Some("server restart".to_owned())))
+        .await
+        .unwrap();
+    // Second WS gets sync.required -> fetches replacement snapshot (voice_authority: null)
+    let _hello1 = rx2.recv().await.unwrap();
+    tx2.send(WebSocketMessage::Text(
+        r#"{"type":"sync.required","data":{"reason":"epoch_changed"}}"#.to_owned(),
+    ))
+    .await
+    .unwrap();
+    let _hello2 = rx2.recv().await.unwrap();
+    send_sync_complete(&tx2, "cursor-0").await;
+
+    let mut rejoined = false;
+    for _ in 0..32 {
+        if let Ok(Ok(ClientEvent::Voice(zephyrvox_sdk::VoiceEvent::Joined {
+            channel_id, ..
+        }))) = tokio::time::timeout(Duration::from_millis(500), events.recv()).await
+        {
+            assert_eq!(channel_id, Snowflake::new(10).unwrap());
+            rejoined = true;
+            break;
+        }
+    }
+    assert!(
+        rejoined,
+        "auto_rejoin_voice cleared intent on post-reconnect snapshot replacement"
+    );
     client.shutdown().await.unwrap();
 }
