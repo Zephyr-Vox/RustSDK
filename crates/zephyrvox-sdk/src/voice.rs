@@ -1,7 +1,7 @@
 //! High-level voice-session lifecycle bound to HTTP and realtime authority.
 
 use std::sync::{
-    Arc, Mutex as StdMutex,
+    Arc, Mutex as StdMutex, Weak,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -14,7 +14,7 @@ use zephyrvox_voice::{
     RevocationReason, SessionKeyCache, VoiceSession as UdpVoiceSession, VoiceStatus,
 };
 
-use crate::{SdkError, voice_api::VoiceIntent};
+use crate::{SdkError, client::ClientInner, voice_api::VoiceIntent};
 
 /// A voice session created by an authenticated HTTP join and owned by the
 /// current realtime control connection.
@@ -39,6 +39,7 @@ pub(crate) struct VoiceSessionInner {
     pub(crate) control_generation: u64,
     pub(crate) voice_intent: Arc<StdMutex<Option<VoiceIntent>>>,
     pub(crate) key_cache: SessionKeyCache,
+    pub(crate) client: Weak<ClientInner>,
     teardown_lock: Mutex<()>,
     left: AtomicBool,
 }
@@ -63,6 +64,9 @@ pub(crate) struct VoiceSessionParts {
     pub(crate) voice_intent: Arc<StdMutex<Option<VoiceIntent>>>,
     /// Zeroizing session-key cache.
     pub(crate) key_cache: SessionKeyCache,
+    /// Weak back-reference to the owning client facade so direct `leave`/`close`
+    /// clears `Client::voice_session()`.
+    pub(crate) client: Weak<ClientInner>,
 }
 
 impl VoiceSession {
@@ -79,6 +83,7 @@ impl VoiceSession {
                 control_generation: parts.control_generation,
                 voice_intent: parts.voice_intent,
                 key_cache: parts.key_cache,
+                client: parts.client,
                 teardown_lock: Mutex::new(()),
                 left: AtomicBool::new(false),
             }),
@@ -199,7 +204,9 @@ impl VoiceSession {
     /// terminal transition.
     pub async fn close(&self) -> Result<(), SdkError> {
         self.clear_voice_intent();
-        self.stop_transport().await
+        let result = self.stop_transport().await;
+        self.clear_client_slot().await;
+        result
     }
 
     /// Stops the UDP worker for an internal control-generation transition
@@ -239,35 +246,51 @@ impl VoiceSession {
     /// after a successful leave are idempotent.
     pub async fn leave(&self) -> Result<(), SdkError> {
         self.clear_voice_intent();
-        let _guard = self.inner.teardown_lock.lock().await;
-        if self.inner.left.load(Ordering::Acquire) {
-            return Ok(());
+        {
+            let _guard = self.inner.teardown_lock.lock().await;
+            if self.inner.left.load(Ordering::Acquire) {
+                return Ok(());
+            }
+
+            let close_result = self.inner.transport.close().await;
+            self.inner.key_cache.remove(self.session_id());
+            let control_id = self.inner.control.id();
+            let leave_result = match control_id {
+                Some(control_id) => self
+                    .inner
+                    .api
+                    .channels()
+                    .leave_voice(
+                        VoiceLeaveRequest {
+                            voice_session_id: self.session_id(),
+                        },
+                        RequestOptions::mutation().with_control_connection(control_id),
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(SdkError::from),
+                None => Err(SdkError::VoiceControlUnavailable),
+            };
+
+            close_result.map_err(SdkError::from)?;
+            leave_result?;
+            self.inner.left.store(true, Ordering::Release);
         }
-
-        let close_result = self.inner.transport.close().await;
-        self.inner.key_cache.remove(self.session_id());
-        let control_id = self.inner.control.id();
-        let leave_result = match control_id {
-            Some(control_id) => self
-                .inner
-                .api
-                .channels()
-                .leave_voice(
-                    VoiceLeaveRequest {
-                        voice_session_id: self.session_id(),
-                    },
-                    RequestOptions::mutation().with_control_connection(control_id),
-                )
-                .await
-                .map(|_| ())
-                .map_err(SdkError::from),
-            None => Err(SdkError::VoiceControlUnavailable),
-        };
-
-        close_result.map_err(SdkError::from)?;
-        leave_result?;
-        self.inner.left.store(true, Ordering::Release);
+        self.clear_client_slot().await;
         Ok(())
+    }
+
+    /// Clears `ClientInner.voice` when it still points to this exact handle.
+    async fn clear_client_slot(&self) {
+        if let Some(client) = self.inner.client.upgrade() {
+            let mut slot = client.voice.lock().await;
+            if slot
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(&current.inner, &self.inner))
+            {
+                *slot = None;
+            }
+        }
     }
 
     /// Waits until the UDP worker reaches a terminal status.

@@ -14,10 +14,10 @@ use tokio::{
     sync::{Mutex, mpsc},
 };
 use zephyrvox_sdk::{
-    ApiClient, Client, ClientConfig, ClientEvent, HttpError, HttpRequest, HttpResponse,
-    HttpTransport, LoginRequest, PacketCodec, ReconnectPolicy, SessionKey, Snowflake, StreamTypeId,
-    VoiceEndpoint, VoiceJoinRequest, VoiceSessionConfig, VoiceSessionId, VoiceStatus,
-    WebSocketConnector, WebSocketMessage, WebSocketSession,
+    ApiClient, Client, ClientConfig, ClientEvent, ConnectionStatus, HttpError, HttpRequest,
+    HttpResponse, HttpTransport, LoginRequest, PacketCodec, ReconnectPolicy, SessionKey,
+    Snowflake, StreamTypeId, VoiceEndpoint, VoiceJoinRequest, VoiceSessionConfig, VoiceSessionId,
+    VoiceStatus, WebSocketConnector, WebSocketMessage, WebSocketSession,
 };
 
 use support::{
@@ -838,4 +838,58 @@ async fn verify_p1_10_auto_rejoin_survives_reconnect_snapshot_replacement() {
         "auto_rejoin_voice cleared intent on post-reconnect snapshot replacement"
     );
     client.shutdown().await.unwrap();
+}
+
+/// P3-23: Calling voice_session.leave() directly should clear Client::voice_session().
+#[tokio::test(flavor = "current_thread")]
+async fn repro_p3_23_direct_voice_session_leave_clears_client_slot() {
+    let voice_socket = UdpSocket::bind(("127.0.0.1", 0)).await.unwrap();
+    let voice_port = voice_socket.local_addr().unwrap().port();
+    let transport = QueueHttp::new([
+        envelope(metadata(voice_port)),
+        envelope(login()),
+        envelope(snapshot()),
+        envelope(voice_join("10", true)),
+        HttpResponse::empty(204),
+    ]);
+    let card = card();
+    let api = ApiClient::with_memory_transport(card.clone(), Arc::new(transport)).unwrap();
+    let client = Client::with_api_client(ClientConfig::new(card), api).unwrap();
+    client.discover().await.unwrap();
+    client
+        .login(LoginRequest {
+            username: "owner".to_owned(),
+            password: "password".to_owned(),
+            device_id: "test".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let (session, server_tx, mut server_rx) = websocket_pair();
+    let connector = FakeConnector::default();
+    connector.push(session).await;
+    let control = client
+        .connect_with_connector(Arc::new(connector))
+        .await
+        .unwrap();
+    send_ready(&server_tx, "11", 4_102_444_800_000).await;
+    let _ = server_rx.recv().await.unwrap();
+    send_sync_complete(&server_tx, "cursor-0").await;
+    control.wait_until_live().await.unwrap();
+
+    let voice = client
+        .join_voice(Snowflake::new(10).unwrap(), VoiceJoinRequest::default())
+        .await
+        .unwrap();
+    voice.leave().await.unwrap();
+    assert!(
+        client.voice_session().await.is_none(),
+        "Client::voice_session() still returns a left session after voice.leave()"
+    );
+    client.shutdown().await.unwrap();
+}
+
+#[allow(dead_code)]
+fn _status_ref() -> ConnectionStatus {
+    ConnectionStatus::Live
 }

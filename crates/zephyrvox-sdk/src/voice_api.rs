@@ -160,6 +160,7 @@ impl Client {
             control_generation: connection_generation,
             voice_intent: Arc::clone(&self.inner.voice_intent),
             key_cache: self.inner.key_cache.clone(),
+            client: Arc::downgrade(&self.inner),
         });
         let previous = self.inner.voice.lock().await.replace(session.clone());
         if let Some(previous) = previous
