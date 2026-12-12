@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{convert::Infallible, fmt, str::FromStr};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
@@ -46,6 +46,20 @@ macro_rules! string_enum {
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(self.as_str())
+            }
+        }
+
+        impl AsRef<str> for $name {
+            fn as_ref(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = Infallible;
+
+            fn from_str(value: &str) -> Result<Self, Self::Err> {
+                Ok(Self::parse(value))
             }
         }
 
@@ -327,27 +341,34 @@ pub enum AccessPrincipal {
     Role(RoleKey),
 }
 
-#[derive(Serialize, Deserialize)]
-struct WireAccessPrincipal {
-    principal_type: String,
+#[derive(Serialize)]
+struct WireAccessPrincipalOut<'a> {
+    principal_type: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     user_id: Option<Snowflake>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    role_key: Option<&'a RoleKey>,
+}
+
+#[derive(Deserialize)]
+struct WireAccessPrincipalIn {
+    principal_type: String,
+    user_id: Option<Snowflake>,
     role_key: Option<RoleKey>,
 }
 
 impl Serialize for AccessPrincipal {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let wire = match self {
-            Self::User(id) => WireAccessPrincipal {
-                principal_type: "user".to_owned(),
+            Self::User(id) => WireAccessPrincipalOut {
+                principal_type: "user",
                 user_id: Some(*id),
                 role_key: None,
             },
-            Self::Role(key) => WireAccessPrincipal {
-                principal_type: "role".to_owned(),
+            Self::Role(key) => WireAccessPrincipalOut {
+                principal_type: "role",
                 user_id: None,
-                role_key: Some(key.clone()),
+                role_key: Some(key),
             },
         };
         wire.serialize(serializer)
@@ -356,7 +377,7 @@ impl Serialize for AccessPrincipal {
 
 impl<'de> Deserialize<'de> for AccessPrincipal {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = WireAccessPrincipal::deserialize(deserializer)?;
+        let wire = WireAccessPrincipalIn::deserialize(deserializer)?;
         match wire.principal_type.as_str() {
             "user" => wire
                 .user_id

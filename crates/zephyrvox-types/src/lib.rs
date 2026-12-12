@@ -10,6 +10,7 @@
 
 mod enums;
 mod error_code;
+pub mod hex;
 mod ids;
 mod media;
 mod metadata;
@@ -23,8 +24,8 @@ pub use enums::{
 };
 pub use error_code::{ErrorCode, ProtocolError};
 pub use ids::{
-    Checkpoint, CommandId, ControlConnectionId, Cursor, EntityVersion, Etag, Geid, IdError,
-    ModerationEpoch, RoleKey, SessionId, Snowflake, StateVersion, StreamEpoch, StreamTypeId,
+    CommandId, ControlConnectionId, Cursor, EntityVersion, Etag, Geid, IdError, ModerationEpoch,
+    RoleKey, SessionId, Snowflake, StateVersion, StreamEpoch, StreamTypeId,
     VoiceAuthorityGeneration, VoiceSessionId,
 };
 pub use media::{

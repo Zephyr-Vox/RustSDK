@@ -7,7 +7,6 @@ use serde::{
 use thiserror::Error;
 
 const MAX_SNOWFLAKE: u64 = i64::MAX as u64;
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// Errors raised when constructing or parsing validated protocol identifiers.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -136,7 +135,7 @@ macro_rules! positive_63bit_id {
 
         impl Serialize for $name {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.serialize_str(&self.0.to_string())
+                serializer.collect_str(&self.0)
             }
         }
 
@@ -225,7 +224,7 @@ macro_rules! u64_decimal_id {
 
         impl Serialize for $name {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.serialize_str(&self.0.to_string())
+                serializer.collect_str(&self.0)
             }
         }
 
@@ -292,34 +291,7 @@ fn decode_hex_16(value: &str) -> Result<[u8; 16], IdError> {
             actual: value.len(),
         });
     }
-    let mut output = [0_u8; 16];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
-        let high = lower_hex_nibble(pair[0]).ok_or(IdError::InvalidHexCharacter {
-            index: index * 2,
-        })?;
-        let low = lower_hex_nibble(pair[1]).ok_or(IdError::InvalidHexCharacter {
-            index: index * 2 + 1,
-        })?;
-        output[index] = (high << 4) | low;
-    }
-    Ok(output)
-}
-
-fn lower_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
-}
-
-fn encode_hex_16(bytes: &[u8; 16]) -> String {
-    let mut out = String::with_capacity(32);
-    for byte in bytes {
-        out.push(HEX_DIGITS[(byte >> 4) as usize] as char);
-        out.push(HEX_DIGITS[(byte & 0x0f) as usize] as char);
-    }
-    out
+    crate::hex::decode_lower_exact::<16>(value).map_err(|index| IdError::InvalidHexCharacter { index })
 }
 
 macro_rules! fixed_hex_128_id {
@@ -344,7 +316,7 @@ macro_rules! fixed_hex_128_id {
 
             /// Returns canonical 32-character lowercase hex.
             pub fn to_hex(self) -> String {
-                encode_hex_16(&self.0)
+                crate::hex::encode_lower(&self.0)
             }
 
             /// Parses 32 lowercase hex characters.
@@ -355,7 +327,8 @@ macro_rules! fixed_hex_128_id {
 
         impl fmt::Display for $name {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&self.to_hex())
+                let mut buf = [0_u8; 32];
+                f.write_str(crate::hex::encode_lower_into(&self.0, &mut buf))
             }
         }
 
@@ -369,7 +342,8 @@ macro_rules! fixed_hex_128_id {
 
         impl Serialize for $name {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.serialize_str(&self.to_hex())
+                let mut buf = [0_u8; 32];
+                serializer.serialize_str(crate::hex::encode_lower_into(&self.0, &mut buf))
             }
         }
 
@@ -399,7 +373,7 @@ fixed_hex_128_id!(
 pub type VoiceSessionId = SessionId;
 
 // ---------------------------------------------------------------------------
-// Opaque strings (Cursor, Etag, RoleKey) & StreamTypeId & Checkpoint
+// Opaque strings (Cursor, Etag, RoleKey) & StreamTypeId
 // ---------------------------------------------------------------------------
 
 /// An authenticated opaque state synchronization cursor.
@@ -588,13 +562,4 @@ impl StreamTypeId {
     pub const fn is_control(self) -> bool {
         self.0 == 0
     }
-}
-
-/// A state stream checkpoint pairing one server epoch with its applied GEID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Checkpoint {
-    /// Process stream epoch.
-    pub stream_epoch: StreamEpoch,
-    /// Highest applied GEID in that epoch.
-    pub geid: Geid,
 }

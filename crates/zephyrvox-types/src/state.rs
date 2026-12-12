@@ -226,8 +226,19 @@ impl VoiceAuthority {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct WireVoiceAuthority {
+#[derive(Serialize)]
+struct WireVoiceAuthorityOut<'a> {
+    channel_id: Snowflake,
+    voice_session_id: VoiceSessionId,
+    voice_authority_generation: VoiceAuthorityGeneration,
+    device_id: &'a str,
+    state: &'static str,
+    control_connection_id: Option<ControlConnectionId>,
+    detach_expires_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct WireVoiceAuthorityIn {
     channel_id: Snowflake,
     voice_session_id: VoiceSessionId,
     voice_authority_generation: VoiceAuthorityGeneration,
@@ -242,16 +253,16 @@ impl Serialize for VoiceAuthority {
         let (state, control_connection_id, detach_expires_at) = match self.state {
             VoiceAuthorityState::Attached {
                 control_connection_id,
-            } => ("attached".to_owned(), Some(control_connection_id), None),
+            } => ("attached", Some(control_connection_id), None),
             VoiceAuthorityState::Detached { detach_expires_at } => {
-                ("detached".to_owned(), None, Some(detach_expires_at))
+                ("detached", None, Some(detach_expires_at))
             }
         };
-        WireVoiceAuthority {
+        WireVoiceAuthorityOut {
             channel_id: self.channel_id,
             voice_session_id: self.voice_session_id,
             voice_authority_generation: self.voice_authority_generation,
-            device_id: self.device_id.clone(),
+            device_id: &self.device_id,
             state,
             control_connection_id,
             detach_expires_at,
@@ -262,7 +273,7 @@ impl Serialize for VoiceAuthority {
 
 impl<'de> Deserialize<'de> for VoiceAuthority {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = WireVoiceAuthority::deserialize(deserializer)?;
+        let wire = WireVoiceAuthorityIn::deserialize(deserializer)?;
         let state = match wire.state.as_str() {
             "attached" => VoiceAuthorityState::Attached {
                 control_connection_id: wire
@@ -322,6 +333,7 @@ pub struct SnapshotState {
     /// Server identity.
     pub server: ServerInfo,
     /// Authenticated user's authority projection.
+    #[serde(rename = "self")]
     pub self_state: SelfState,
     /// All visible users and their presence projections.
     pub users: Vec<UserPresence>,
@@ -335,21 +347,8 @@ pub struct SnapshotState {
     pub voice_memberships: Vec<VoiceMembership>,
 }
 
-/// Wire layout helper because `self` is a Rust keyword.
-#[derive(Serialize, Deserialize)]
-struct WireSnapshotState {
-    server: ServerInfo,
-    #[serde(rename = "self")]
-    self_state: SelfState,
-    users: Vec<UserPresence>,
-    roles: Vec<Role>,
-    groups: Vec<Group>,
-    channels: Vec<Channel>,
-    voice_memberships: Vec<VoiceMembership>,
-}
-
 /// Complete replace-style snapshot returned by `GET /api/v1/state/snapshot`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateSnapshot {
     /// Authenticated opaque cursor at this snapshot boundary.
     pub cursor: Cursor,
@@ -361,57 +360,6 @@ pub struct StateSnapshot {
     pub state_version: StateVersion,
     /// Full authoritative state projection.
     pub state: SnapshotState,
-}
-
-#[derive(Serialize, Deserialize)]
-struct WireStateSnapshot {
-    cursor: Cursor,
-    stream_epoch: StreamEpoch,
-    geid: Geid,
-    state_version: StateVersion,
-    state: WireSnapshotState,
-}
-
-impl Serialize for StateSnapshot {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        WireStateSnapshot {
-            cursor: self.cursor.clone(),
-            stream_epoch: self.stream_epoch,
-            geid: self.geid,
-            state_version: self.state_version,
-            state: WireSnapshotState {
-                server: self.state.server.clone(),
-                self_state: self.state.self_state.clone(),
-                users: self.state.users.clone(),
-                roles: self.state.roles.clone(),
-                groups: self.state.groups.clone(),
-                channels: self.state.channels.clone(),
-                voice_memberships: self.state.voice_memberships.clone(),
-            },
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for StateSnapshot {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let wire = WireStateSnapshot::deserialize(deserializer)?;
-        Ok(Self {
-            cursor: wire.cursor,
-            stream_epoch: wire.stream_epoch,
-            geid: wire.geid,
-            state_version: wire.state_version,
-            state: SnapshotState {
-                server: wire.state.server,
-                self_state: wire.state.self_state,
-                users: wire.state.users,
-                roles: wire.state.roles,
-                groups: wire.state.groups,
-                channels: wire.state.channels,
-                voice_memberships: wire.state.voice_memberships,
-            },
-        })
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -891,27 +839,23 @@ fn serialize_event_kind(kind: &StateEventKind) -> Result<serde_json::Value, serd
             serde_json::to_value(v)
         }
         StateEventKind::GroupDeleted { id, version } => {
-            serde_json::to_value(serde_json::json!({ "id": id, "version": version }))
+            Ok(serde_json::json!({ "id": id, "version": version }))
         }
         StateEventKind::GroupAccessUpdated { group_id, version } => {
-            serde_json::to_value(serde_json::json!({ "group_id": group_id, "version": version }))
+            Ok(serde_json::json!({ "group_id": group_id, "version": version }))
         }
         StateEventKind::ChannelCreated(v) | StateEventKind::ChannelUpdated(v) => {
             serde_json::to_value(v)
         }
         StateEventKind::ChannelDeleted { id, version } => {
-            serde_json::to_value(serde_json::json!({ "id": id, "version": version }))
+            Ok(serde_json::json!({ "id": id, "version": version }))
         }
         StateEventKind::ChannelAccessUpdated {
             channel_id,
             version,
-        } => serde_json::to_value(
-            serde_json::json!({ "channel_id": channel_id, "version": version }),
-        ),
+        } => Ok(serde_json::json!({ "channel_id": channel_id, "version": version })),
         StateEventKind::RoleCreated(v) | StateEventKind::RoleUpdated(v) => serde_json::to_value(v),
-        StateEventKind::RoleDeleted { key } => {
-            serde_json::to_value(serde_json::json!({ "key": key }))
-        }
+        StateEventKind::RoleDeleted { key } => Ok(serde_json::json!({ "key": key })),
         StateEventKind::RbacBindingUpdated {
             scope,
             entity_version,
@@ -919,32 +863,24 @@ fn serialize_event_kind(kind: &StateEventKind) -> Result<serde_json::Value, serd
         | StateEventKind::RbacConfigUpdated {
             scope,
             entity_version,
-        } => serde_json::to_value(
-            serde_json::json!({ "scope": scope, "entity_version": entity_version }),
-        ),
+        } => Ok(serde_json::json!({ "scope": scope, "entity_version": entity_version })),
         StateEventKind::OwnerTransferred {
             previous_owner_id,
             new_owner_id,
-        } => serde_json::to_value(serde_json::json!({
+        } => Ok(serde_json::json!({
             "previous_owner_id": previous_owner_id,
             "new_owner_id": new_owner_id,
         })),
         StateEventKind::UserCreated(u)
         | StateEventKind::UserUpdated(u)
-        | StateEventKind::PresenceUpdated(u) => {
-            serde_json::to_value(serde_json::json!({ "user": u }))
-        }
-        StateEventKind::UserDeleted { id } => {
-            serde_json::to_value(serde_json::json!({ "id": id }))
-        }
-        StateEventKind::SelfUpdated(s) => serde_json::to_value(serde_json::json!({ "self": s })),
-        StateEventKind::ChannelMemberJoined(m) => {
-            serde_json::to_value(serde_json::json!({ "membership": m }))
-        }
+        | StateEventKind::PresenceUpdated(u) => Ok(serde_json::json!({ "user": u })),
+        StateEventKind::UserDeleted { id } => Ok(serde_json::json!({ "id": id })),
+        StateEventKind::SelfUpdated(s) => Ok(serde_json::json!({ "self": s })),
+        StateEventKind::ChannelMemberJoined(m) => Ok(serde_json::json!({ "membership": m })),
         StateEventKind::ChannelMemberLeft {
             user_id,
             channel_id,
-        } => serde_json::to_value(serde_json::json!({
+        } => Ok(serde_json::json!({
             "user_id": user_id,
             "channel_id": channel_id,
         })),
@@ -952,7 +888,7 @@ fn serialize_event_kind(kind: &StateEventKind) -> Result<serde_json::Value, serd
             authority,
             previous_voice_session_id,
             reason,
-        } => serde_json::to_value(serde_json::json!({
+        } => Ok(serde_json::json!({
             "authority": authority,
             "previous_voice_session_id": previous_voice_session_id,
             "reason": reason,
@@ -964,7 +900,7 @@ fn serialize_event_kind(kind: &StateEventKind) -> Result<serde_json::Value, serd
         | StateEventKind::ModerationMuteRemoved {
             scope,
             moderation_epoch,
-        } => serde_json::to_value(serde_json::json!({
+        } => Ok(serde_json::json!({
             "scope": scope,
             "moderation_epoch": moderation_epoch,
         })),
@@ -1066,25 +1002,21 @@ impl ClientState {
     pub fn effective_permissions(&self, scope: &Scope) -> &[Permission] {
         match scope {
             Scope::Server => &self.self_state.server_permissions,
-            Scope::Group { id } => self
+            Scope::Group { .. } => self
                 .self_state
                 .scoped_permissions
-                .get(&format!("group:{id}"))
+                .get(&scope.key())
                 .map(Vec::as_slice)
                 .unwrap_or(&self.self_state.server_permissions),
             Scope::Channel { id } => {
-                if let Some(perms) = self
-                    .self_state
-                    .scoped_permissions
-                    .get(&format!("channel:{id}"))
-                {
+                if let Some(perms) = self.self_state.scoped_permissions.get(&scope.key()) {
                     return perms.as_slice();
                 }
                 if let Some(group_id) = self.channels.get(id).and_then(|c| c.group_id)
                     && let Some(perms) = self
                         .self_state
                         .scoped_permissions
-                        .get(&format!("group:{group_id}"))
+                        .get(&Scope::Group { id: group_id }.key())
                 {
                     return perms.as_slice();
                 }
@@ -1139,7 +1071,9 @@ impl ClientState {
                 Arc::make_mut(&mut self.groups).insert(group.id, Arc::new(group.clone()));
             }
             StateEventKind::GroupDeleted { id, .. } => {
-                Arc::make_mut(&mut self.groups).remove(id);
+                if self.groups.contains_key(id) {
+                    Arc::make_mut(&mut self.groups).remove(id);
+                }
                 let removed_channels: Vec<Snowflake> = self
                     .channels
                     .values()
@@ -1151,15 +1085,23 @@ impl ClientState {
                     for ch_id in &removed_channels {
                         channels.remove(ch_id);
                     }
-                    let memberships = Arc::make_mut(&mut self.voice_memberships);
-                    memberships.retain(|_, m| !removed_channels.contains(&m.channel_id));
+                    if self
+                        .voice_memberships
+                        .values()
+                        .any(|m| removed_channels.contains(&m.channel_id))
+                    {
+                        let memberships = Arc::make_mut(&mut self.voice_memberships);
+                        memberships.retain(|_, m| !removed_channels.contains(&m.channel_id));
+                    }
                 }
             }
             StateEventKind::ChannelCreated(channel) | StateEventKind::ChannelUpdated(channel) => {
                 Arc::make_mut(&mut self.channels).insert(channel.id, Arc::new(channel.clone()));
             }
             StateEventKind::ChannelDeleted { id, .. } => {
-                Arc::make_mut(&mut self.channels).remove(id);
+                if self.channels.contains_key(id) {
+                    Arc::make_mut(&mut self.channels).remove(id);
+                }
                 if self
                     .voice_memberships
                     .values()
@@ -1172,7 +1114,9 @@ impl ClientState {
                 Arc::make_mut(&mut self.roles).insert(role.key.clone(), Arc::new(role.clone()));
             }
             StateEventKind::RoleDeleted { key } => {
-                Arc::make_mut(&mut self.roles).remove(key);
+                if self.roles.contains_key(key) {
+                    Arc::make_mut(&mut self.roles).remove(key);
+                }
             }
             StateEventKind::UserCreated(user)
             | StateEventKind::UserUpdated(user)
@@ -1180,7 +1124,9 @@ impl ClientState {
                 Arc::make_mut(&mut self.users).insert(user.id, Arc::new(user.clone()));
             }
             StateEventKind::UserDeleted { id } => {
-                Arc::make_mut(&mut self.users).remove(id);
+                if self.users.contains_key(id) {
+                    Arc::make_mut(&mut self.users).remove(id);
+                }
                 if self.voice_memberships.contains_key(id) {
                     Arc::make_mut(&mut self.voice_memberships).remove(id);
                 }
@@ -1222,6 +1168,10 @@ impl ClientState {
     }
 
     /// Updates checkpoint metadata when `sync.complete` arrives.
+    ///
+    /// If `stream_epoch` advanced to a new server process epoch, resets `geid`
+    /// and `state_version` unconditionally so events in the new epoch are never
+    /// dropped against a higher waterline from the prior epoch.
     pub fn advance_sync_complete(
         &mut self,
         cursor: Cursor,
@@ -1230,12 +1180,17 @@ impl ClientState {
         state_version: StateVersion,
     ) {
         self.cursor = cursor;
-        self.stream_epoch = stream_epoch;
-        if geid > self.geid {
+        if stream_epoch != self.stream_epoch {
+            self.stream_epoch = stream_epoch;
             self.geid = geid;
-        }
-        if state_version > self.state_version {
             self.state_version = state_version;
+        } else {
+            if geid > self.geid {
+                self.geid = geid;
+            }
+            if state_version > self.state_version {
+                self.state_version = state_version;
+            }
         }
     }
 }
