@@ -1,35 +1,30 @@
-use crate::{AccessToken, BoxFuture, RealtimeError};
-use zephyrvox_types::StateSnapshot;
+use std::{future::Future, pin::Pin};
 
-/// Supplies the authenticated snapshot and access lease to realtime.
-///
-/// The trait keeps the realtime crate independent from HTTP. In the finished
-/// facade, `zephyrvox-sdk` adapts the HTTP `ApiClient` here; tests and
-/// embedded hosts can provide an in-memory implementation. Implementations
-/// should share the HTTP client's refresh singleflight and must never put a
-/// refresh token in the returned [`AccessToken`].
-pub trait SnapshotProvider: Send + Sync {
-    /// Fetches a complete replacement snapshot.
-    ///
-    /// The future owns its result and may perform token refresh before the
-    /// snapshot request. A provider error is returned to the connection task,
-    /// which may retry it according to the reconnect policy.
-    fn snapshot(&self) -> BoxFuture<'static, Result<StateSnapshot, RealtimeError>>;
+use zephyrvox_types::{AccessToken, StateSnapshot};
 
-    /// Returns the current access token for a WebSocket upgrade.
-    ///
-    /// Implementations must refresh or otherwise validate credentials before
-    /// returning an unusable token. The token is sent only as an upgrade
-    /// header by the realtime transport.
-    fn access_token(&self) -> BoxFuture<'static, Result<AccessToken, RealtimeError>>;
+use crate::RealtimeError;
 
-    /// Refreshes the access lease using an out-of-band credential mechanism
-    /// (such as HTTP refresh rotation) without exposing any refresh token to
-    /// the WebSocket layer.
-    ///
-    /// Providers that do not support token refresh inherit the default
-    /// implementation returning [`RealtimeError::AuthenticationExpired`].
-    fn refresh_access_token(&self) -> BoxFuture<'static, Result<AccessToken, RealtimeError>> {
-        Box::pin(async { Err(RealtimeError::AuthenticationExpired) })
+/// Object-safe boxed async future alias.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Single cohesive provider interface supplying tokens, snapshots, and epoch-change hooks
+/// to the realtime WebSocket engine.
+pub trait RealtimeProvider: Send + Sync {
+    /// Returns the currently active `(AccessToken, token_generation)`.
+    fn access_token(&self) -> BoxFuture<'_, Result<(AccessToken, u64), RealtimeError>>;
+
+    /// Rotates the expired token belonging to `failed_generation` via single-flight refresh.
+    fn refresh_access(
+        &self,
+        failed_generation: u64,
+    ) -> BoxFuture<'_, Result<(AccessToken, u64), RealtimeError>>;
+
+    /// Fetches a full replacement state snapshot (`GET /api/v1/state/snapshot`).
+    fn fetch_snapshot(&self) -> BoxFuture<'_, Result<StateSnapshot, RealtimeError>>;
+
+    /// Optional callback invoked when `sync.required` reports `reason == "epoch_changed"`,
+    /// allowing the host to refresh `GET /api/v1/metadata`.
+    fn on_epoch_changed(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
     }
 }

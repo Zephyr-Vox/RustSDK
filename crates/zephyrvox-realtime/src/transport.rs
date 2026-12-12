@@ -1,88 +1,94 @@
-use std::sync::Arc;
+use std::{error::Error as StdError, sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
+use tokio::{net::TcpStream, time::timeout};
 use tokio_tungstenite::{
-    Connector, WebSocketStream, connect_async_tls_with_config,
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{
-        Error as TungsteniteError, Message, client::IntoClientRequest, protocol::WebSocketConfig,
+        Error as WsError, Message,
+        client::IntoClientRequest,
+        http::HeaderValue,
+        protocol::{CloseFrame, frame::coding::CloseCode},
     },
 };
 use url::Url;
+use zephyrvox_types::AccessToken;
+use zephyrvox_wire::{
+    EnvelopeError, HEADER_RETRY_AFTER, ServerCard, TransportScheme, decode_envelope,
+    parse_retry_after,
+    tls::{TlsVerificationFailure, extract_tls_failure, pinned_client_config},
+};
 
-use crate::{AccessToken, BoxFuture, RealtimeError, tls::pinned_client_config};
-use zephyrvox_wire::{AUTHORIZATION, ServerCard, TransportScheme};
+use crate::{BoxFuture, RealtimeError};
 
-/// A transport message presented to the connection coordinator.
+/// Protocol-level WebSocket messages exchanged with [`WebSocketSession`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WebSocketMessage {
-    /// UTF-8 application text.
+    /// UTF-8 JSON text frame.
     Text(String),
-    /// Peer ping payload; the coordinator must answer with a pong.
+    /// RFC 6455 Ping frame.
     Ping(Vec<u8>),
-    /// Peer pong payload.
+    /// RFC 6455 Pong frame.
     Pong(Vec<u8>),
-    /// Close notification supplied by a transport that does not expose its
-    /// WebSocket close code.
-    Close(Option<String>),
-    /// Close frame including the protocol code when the transport exposes it.
-    ///
-    /// The connection coordinator uses server-defined terminal codes, such as
-    /// authentication expiry, to stop reconnecting instead of treating every
-    /// close as a transient network failure.
-    CloseFrame {
-        /// WebSocket close code, if the peer supplied a close frame.
-        code: Option<u16>,
-        /// Optional UTF-8 close reason.
-        reason: Option<String>,
-    },
+    /// RFC 6455 Close frame with optional `(status_code, reason)`.
+    Close(Option<(u16, String)>),
 }
 
-/// One connected WebSocket session.
-///
-/// The methods are intentionally object-safe and use boxed futures so tests
-/// can supply an in-memory fake without depending on tungstenite. A session
-/// has one logical owner: the connection coordinator performs all sends and
-/// receives on its Tokio task, avoiding concurrent WebSocket writers.
+/// Active WebSocket session abstraction supporting both production sockets and mock tests.
 pub trait WebSocketSession: Send {
-    /// Sends one application text frame.
-    fn send_text<'a>(&'a mut self, text: String) -> BoxFuture<'a, Result<(), RealtimeError>>;
+    /// Sends one message frame.
+    fn send(&mut self, message: WebSocketMessage) -> BoxFuture<'_, Result<(), RealtimeError>>;
 
-    /// Sends a protocol pong in response to a peer ping.
-    fn send_pong<'a>(&'a mut self, payload: Vec<u8>) -> BoxFuture<'a, Result<(), RealtimeError>>;
+    /// Reads the next message frame, returning `Ok(None)` on clean EOF.
+    fn next_message(&mut self) -> BoxFuture<'_, Result<Option<WebSocketMessage>, RealtimeError>>;
 
-    /// Receives the next transport message, or `None` after an orderly EOF.
-    fn receive<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<WebSocketMessage>, RealtimeError>>;
-
-    /// Requests an orderly close and releases the underlying socket.
-    fn close<'a>(&'a mut self) -> BoxFuture<'a, Result<(), RealtimeError>>;
+    /// Sends a graceful Close frame.
+    fn close(&mut self, code: u16, reason: String) -> BoxFuture<'_, Result<(), RealtimeError>>;
 }
 
-/// Factory for authenticated WebSocket sessions.
-///
-/// Implementations must use the supplied access token only in the upgrade
-/// request. The token is never placed in the URL, and a refresh token is not
-/// accepted by this trait. The returned future owns its result and may outlive
-/// the caller's stack frame.
+/// Factory dialing authenticated WebSocket connections.
 pub trait WebSocketConnector: Send + Sync {
-    /// Opens one authenticated session for `url`.
+    /// Dials `url` with `Authorization: Bearer <token>`.
     fn connect(
         &self,
         url: Url,
-        access_token: AccessToken,
-    ) -> BoxFuture<'static, Result<Box<dyn WebSocketSession>, RealtimeError>>;
+        token: &AccessToken,
+    ) -> BoxFuture<'_, Result<Box<dyn WebSocketSession>, RealtimeError>>;
 }
 
-/// The production Tokio/tungstenite connector selected by a [`ServerCard`].
+/// Production WebSocket connector backed by `tokio-tungstenite` and shared SPKI TLS pinning.
 #[derive(Clone)]
 pub struct TokioTungsteniteConnector {
-    card: ServerCard,
+    tls_connector: Option<Connector>,
+    connect_timeout: Duration,
+}
+
+impl std::fmt::Debug for TokioTungsteniteConnector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokioTungsteniteConnector")
+            .field("tls", &self.tls_connector.is_some())
+            .field("connect_timeout", &self.connect_timeout)
+            .finish()
+    }
 }
 
 impl TokioTungsteniteConnector {
-    /// Creates a connector whose TLS mode and SPKI fingerprint are fixed by
-    /// `card`. The connector never downgrades a TLS card to plaintext.
-    pub fn new(card: ServerCard) -> Self {
-        Self { card }
+    /// Builds a connector configured for `card` with hard handshake timeout and `TCP_NODELAY`.
+    pub fn new(card: &ServerCard, connect_timeout: Duration) -> Result<Self, RealtimeError> {
+        let tls_connector = if card.scheme() == TransportScheme::Tls {
+            let fp = card.fingerprint().ok_or_else(|| {
+                RealtimeError::Protocol("TLS server card missing SPKI fingerprint".to_owned())
+            })?;
+            let cfg = pinned_client_config(fp)
+                .map_err(|err| RealtimeError::Transport(format!("invalid TLS config: {err}")))?;
+            Some(Connector::Rustls(Arc::new(cfg)))
+        } else {
+            None
+        };
+        Ok(Self {
+            tls_connector,
+            connect_timeout,
+        })
     }
 }
 
@@ -90,163 +96,123 @@ impl WebSocketConnector for TokioTungsteniteConnector {
     fn connect(
         &self,
         url: Url,
-        access_token: AccessToken,
-    ) -> BoxFuture<'static, Result<Box<dyn WebSocketSession>, RealtimeError>> {
-        let card = self.card.clone();
+        token: &AccessToken,
+    ) -> BoxFuture<'_, Result<Box<dyn WebSocketSession>, RealtimeError>> {
+        let tls_connector = self.tls_connector.clone();
+        let connect_timeout = self.connect_timeout;
+        let auth_header = format!("Bearer {}", token.as_str());
+
         Box::pin(async move {
-            if !url_matches_card(&url, &card) {
-                return Err(RealtimeError::Protocol(
-                    "WebSocket URL does not match server card authority".to_owned(),
-                ));
-            }
             let mut request = url
                 .as_str()
                 .into_client_request()
-                .map_err(|error| RealtimeError::Transport(error.to_string()))?;
-            let value = format!("Bearer {}", access_token.as_str());
-            let header = value.parse().map_err(|error| {
-                RealtimeError::Transport(format!("invalid authorization header: {error}"))
+                .map_err(|err| RealtimeError::Protocol(format!("invalid WS URL: {err}")))?;
+            let header_val = HeaderValue::from_str(&auth_header).map_err(|_| {
+                RealtimeError::Protocol("invalid access token header characters".to_owned())
             })?;
-            request.headers_mut().insert(AUTHORIZATION, header);
+            request.headers_mut().insert("Authorization", header_val);
 
-            let mut pin_failure = None;
-            let connector = if let Some(fingerprint) = card.fingerprint() {
-                let (config, failure) = pinned_client_config(fingerprint)?;
-                pin_failure = Some(failure);
-                Some(Connector::Rustls(Arc::new(config)))
-            } else {
-                None
-            };
-            let websocket_config = WebSocketConfig::default()
-                .max_message_size(Some(256 * 1024))
-                .max_frame_size(Some(256 * 1024));
-            let (stream, _) = match connect_async_tls_with_config(
-                request,
-                Some(websocket_config),
-                true,
-                connector,
+            // disable_nagle = true enables TCP_NODELAY for low-latency control frames.
+            let connected = timeout(
+                connect_timeout,
+                connect_async_tls_with_config(request, None, true, tls_connector),
             )
             .await
-            {
-                Ok(result) => result,
-                Err(error) => {
-                    if let Some(failure) = pin_failure
-                        .and_then(|failure| failure.lock().ok().and_then(|recorded| *recorded))
-                    {
-                        return Err(failure.into_error());
-                    }
-                    return Err(map_upgrade_error(error));
+            .map_err(|_| RealtimeError::Timeout("WebSocket connect handshake timed out".to_owned()))?;
+
+            match connected {
+                Ok((stream, _response)) => {
+                    Ok(Box::new(TungsteniteSession { stream }) as Box<dyn WebSocketSession>)
+                }
+                Err(err) => Err(map_ws_error(err)),
+            }
+        })
+    }
+}
+
+struct TungsteniteSession {
+    stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
+}
+
+impl WebSocketSession for TungsteniteSession {
+    fn send(&mut self, message: WebSocketMessage) -> BoxFuture<'_, Result<(), RealtimeError>> {
+        Box::pin(async move {
+            let wire = match message {
+                WebSocketMessage::Text(text) => Message::Text(text.into()),
+                WebSocketMessage::Ping(bytes) => Message::Ping(bytes.into()),
+                WebSocketMessage::Pong(bytes) => Message::Pong(bytes.into()),
+                WebSocketMessage::Close(frame) => {
+                    Message::Close(frame.map(|(code, reason)| CloseFrame {
+                        code: CloseCode::from(code),
+                        reason: reason.into(),
+                    }))
                 }
             };
-            Ok(Box::new(TokioTungsteniteSession { stream }) as Box<dyn WebSocketSession>)
-        })
-    }
-}
-
-/// Confines the production connector to the card authority and fixed v1 path.
-/// This check also protects callers that use the public connector directly
-/// instead of going through [`crate::ControlConnection`].
-fn url_matches_card(url: &Url, card: &ServerCard) -> bool {
-    let expected_scheme = match card.scheme() {
-        TransportScheme::Plain => "ws",
-        TransportScheme::Tls => "wss",
-    };
-    let host_matches = match url.host_str() {
-        Some(host) if card.host().contains(':') => {
-            host.strip_prefix('[')
-                .and_then(|inner| inner.strip_suffix(']'))
-                == Some(card.host())
-        }
-        Some(host) => host == card.host(),
-        None => false,
-    };
-    url.scheme() == expected_scheme
-        && host_matches
-        && url.port_or_known_default() == Some(card.port())
-        && url.path() == "/api/v0/ws"
-        && url.query().is_none()
-        && url.fragment().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
-}
-
-struct TokioTungsteniteSession {
-    stream: WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-}
-
-impl WebSocketSession for TokioTungsteniteSession {
-    fn send_text<'a>(&'a mut self, text: String) -> BoxFuture<'a, Result<(), RealtimeError>> {
-        Box::pin(async move {
-            self.stream
-                .send(Message::Text(text.into()))
-                .await
-                .map_err(|error| RealtimeError::Transport(error.to_string()))
+            self.stream.send(wire).await.map_err(map_ws_error)
         })
     }
 
-    fn send_pong<'a>(&'a mut self, payload: Vec<u8>) -> BoxFuture<'a, Result<(), RealtimeError>> {
+    fn next_message(&mut self) -> BoxFuture<'_, Result<Option<WebSocketMessage>, RealtimeError>> {
         Box::pin(async move {
-            self.stream
-                .send(Message::Pong(payload.into()))
-                .await
-                .map_err(|error| RealtimeError::Transport(error.to_string()))
-        })
-    }
-
-    fn receive<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<WebSocketMessage>, RealtimeError>> {
-        Box::pin(async move {
-            loop {
-                match self.stream.next().await {
-                    None => return Ok(None),
-                    Some(Ok(Message::Text(text))) => {
-                        return Ok(Some(WebSocketMessage::Text(text.to_string())));
-                    }
-                    Some(Ok(Message::Ping(payload))) => {
-                        return Ok(Some(WebSocketMessage::Ping(payload.to_vec())));
-                    }
-                    Some(Ok(Message::Pong(payload))) => {
-                        return Ok(Some(WebSocketMessage::Pong(payload.to_vec())));
-                    }
-                    Some(Ok(Message::Close(frame))) => {
-                        return Ok(Some(WebSocketMessage::CloseFrame {
-                            code: frame.as_ref().map(|frame| frame.code.into()),
-                            reason: frame.map(|frame| frame.reason.to_string()),
-                        }));
-                    }
-                    Some(Ok(Message::Binary(_))) => {
-                        return Err(RealtimeError::Protocol(
-                            "binary WebSocket frames are not accepted".to_owned(),
-                        ));
-                    }
-                    Some(Ok(Message::Frame(_))) => {}
-                    Some(Err(error)) => return Err(RealtimeError::Transport(error.to_string())),
+            match self.stream.next().await {
+                None => Ok(None),
+                Some(Ok(Message::Text(text))) => Ok(Some(WebSocketMessage::Text(text.to_string()))),
+                Some(Ok(Message::Ping(bytes))) => Ok(Some(WebSocketMessage::Ping(bytes.to_vec()))),
+                Some(Ok(Message::Pong(bytes))) => Ok(Some(WebSocketMessage::Pong(bytes.to_vec()))),
+                Some(Ok(Message::Close(frame))) => {
+                    let parsed = frame.map(|f| (u16::from(f.code), f.reason.to_string()));
+                    Ok(Some(WebSocketMessage::Close(parsed)))
                 }
+                Some(Ok(Message::Binary(_) | Message::Frame(_))) => Err(RealtimeError::Protocol(
+                    "unexpected binary WebSocket frame".to_owned(),
+                )),
+                Some(Err(err)) => Err(map_ws_error(err)),
             }
         })
     }
 
-    fn close<'a>(&'a mut self) -> BoxFuture<'a, Result<(), RealtimeError>> {
+    fn close(&mut self, code: u16, reason: String) -> BoxFuture<'_, Result<(), RealtimeError>> {
         Box::pin(async move {
-            self.stream
-                .close(None)
-                .await
-                .map_err(|error| RealtimeError::Transport(error.to_string()))
+            let frame = CloseFrame {
+                code: CloseCode::from(code),
+                reason: reason.into(),
+            };
+            let _ = self.stream.send(Message::Close(Some(frame))).await;
+            let _ = self.stream.close(None).await;
+            Ok(())
         })
     }
 }
 
-/// Maps an HTTP response from the WebSocket upgrade into the reconnect
-/// classification used by the connection coordinator.
-fn map_upgrade_error(error: TungsteniteError) -> RealtimeError {
-    match error {
-        TungsteniteError::Http(response) => match response.status().as_u16() {
-            401 => RealtimeError::AuthenticationExpired,
-            403 => RealtimeError::Protocol("WebSocket upgrade was forbidden".to_owned()),
-            _ => RealtimeError::Transport(format!(
-                "WebSocket upgrade failed with HTTP status {}",
-                response.status()
-            )),
-        },
-        error => RealtimeError::Transport(error.to_string()),
+fn map_ws_error(err: WsError) -> RealtimeError {
+    if let Some(failure) = extract_tls_failure(&err as &(dyn StdError + 'static)) {
+        return match failure {
+            TlsVerificationFailure::PinMismatch { expected, actual } => {
+                RealtimeError::TlsPinMismatch { expected, actual }
+            }
+            TlsVerificationFailure::InvalidCertificate => RealtimeError::TlsInvalidCertificate,
+        };
     }
+
+    if let WsError::Http(resp) = err {
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get(HEADER_RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_retry_after);
+        let body = resp.into_body().unwrap_or_default();
+        let (code, message) = match decode_envelope::<serde_json::Value>(&body, retry_after) {
+            Err(EnvelopeError::Protocol(proto)) => (Some(proto.code), proto.message),
+            _ => (None, format!("HTTP {status} upgrade rejected")),
+        };
+        return RealtimeError::UpgradeRejected {
+            status,
+            code,
+            retry_after,
+            message,
+        };
+    }
+
+    RealtimeError::Transport(err.to_string())
 }

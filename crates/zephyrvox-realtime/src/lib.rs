@@ -1,43 +1,36 @@
-//! Tokio-first WebSocket control-plane synchronization for CommunityServer.
+//! Protocol v1 WebSocket realtime state-sync engine and voice signaling client.
 //!
-//! The crate deliberately separates the protocol parser, ordered state
-//! projection, synchronization state machine, transport adapter, and
-//! connection coordinator. Applications normally use [`ControlConnection`]
-//! while tests and alternative hosts can exercise [`StateStore`],
-//! [`SyncMachine`], and [`WebSocketConnector`] independently.
+//! Features:
+//! - Monotonic `sync_id` state machine supporting live in-place resync (`sync.hello(k+1)`)
+//! - Non-blocking background snapshot fetch during resync so Ping/Pong and `auth.update` stay responsive
+//! - `?replaces=<old_control_connection_id>` fast zombie-connection replacement on reconnect
+//! - Cold-start `initial_presence` support
+//! - Monotonic-clock access-token renewal with generation-based refresh deduplication
+//! - Equal-Jitter reconnect backoff honoring `Retry-After` and `reconnect_now()` wakeups
+//! - Built-in WS voice commands (`voice.join`, `voice.attach`, `voice.leave`)
+//! - Shared TLS SPKI pin verification via [`zephyrvox_wire::tls`]
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-mod command;
 mod config;
 mod connection;
 mod engine;
 mod error;
-mod event;
 mod frame;
-mod future;
 mod provider;
-mod state;
-mod sync;
-mod tls;
-mod token;
+mod state_store;
 mod transport;
 
-pub use command::{CommandAck, PresenceCommand};
-pub use config::{ConnectionStatus, RealtimeConfig, ReconnectPolicy};
+pub use config::{RealtimeConfig, ReconnectPolicy};
 pub use connection::ControlConnection;
-pub use error::{CommandError, RealtimeError, StateApplyError, SyncError};
-pub use event::ClientEvent;
+pub use engine::RealtimeEvent;
+pub use error::{CloseReason, RealtimeError};
 pub use frame::{
-    AuthRevoked, ConnectionReady, ServerFrame, SyncComplete, SyncReplay, SyncRequired,
-    UnknownFrame, VoiceStats, VoiceStatsData, parse_server_frame,
+    AuthUpdateAck, PresenceSetAck, VoiceAttachAck, VoiceJoinAck, VoiceLeaveAck,
 };
-pub use future::BoxFuture;
-pub use provider::SnapshotProvider;
-pub use state::{ApplyOutcome, StateEventReceiver, StateStore};
-pub use sync::{SyncMachine, SyncPhase};
-pub use token::AccessToken;
+pub use provider::{BoxFuture, RealtimeProvider};
+pub use state_store::StateStore;
 pub use transport::{
     TokioTungsteniteConnector, WebSocketConnector, WebSocketMessage, WebSocketSession,
 };

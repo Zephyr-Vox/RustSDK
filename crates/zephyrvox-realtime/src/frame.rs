@@ -1,304 +1,416 @@
-use serde::Deserialize;
-use serde_json::Value;
+use std::collections::BTreeMap;
 
-use crate::{CommandError, RealtimeError};
-use zephyrvox_types::{ControlConnectionId, Cursor, Geid, StateEvent, VoiceSessionId};
+use serde::{Deserialize, Serialize};
+use zephyrvox_types::{
+    AuthRevokedReason, CommandId, ControlConnectionId, Cursor, ErrorCode, Geid, Presence,
+    ProtocolError, SecretString, Snowflake, StateEvent, StateVersion, StreamEpoch,
+    VoiceAuthorityGeneration, VoiceJoinAction, VoiceSessionId, VoiceStats,
+};
 
-/// The first server frame after a successful WebSocket upgrade.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct ConnectionReady {
-    /// Server-assigned owner identifier for this control connection.
+/// Acknowledgement for `presence.set`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresenceSetAck {
+    /// Sequenced command ID assigned by the server.
+    pub command_id: CommandId,
+}
+
+/// Acknowledgement for `auth.update`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthUpdateAck {
+    /// Remaining access token lifetime in milliseconds for monotonic renewal scheduling.
+    pub access_expires_in_ms: i64,
+    /// Server Unix millisecond clock.
+    pub server_time: i64,
+}
+
+/// Acknowledgement for `voice.join` containing negotiated UDP transport credentials.
+#[derive(Debug, Clone)]
+pub struct VoiceJoinAck {
+    /// Whether the server created, reused, or moved the voice session.
+    pub action: VoiceJoinAction,
+    /// 128-bit UDP voice session identifier.
+    pub voice_session_id: VoiceSessionId,
+    /// Joined voice channel ID.
+    pub channel_id: Snowflake,
+    /// Whether AES-256-GCM encryption is enabled.
+    pub encrypted: bool,
+    /// Base64-encoded 32-byte master session key (zeroized on drop; `None` in plaintext mode or reuse).
+    pub key_b64: Option<SecretString>,
+    /// Negotiated maximum UDP media payload in bytes.
+    pub max_payload: usize,
+    /// Session expiry timestamp in Unix milliseconds.
+    pub expires_at: i64,
+    /// Optional server warning (e.g., `"plaintext_mode"`).
+    pub warning: Option<String>,
+}
+
+/// Acknowledgement for `voice.attach` confirming ownership transfer of a detached UDP session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceAttachAck {
+    /// Reclaimed UDP voice session identifier.
+    pub voice_session_id: VoiceSessionId,
+    /// Channel ID where the session remains active.
+    pub channel_id: Snowflake,
+    /// Updated voice authority generation.
+    pub voice_authority_generation: VoiceAuthorityGeneration,
+    /// New owning WebSocket control connection ID.
     pub control_connection_id: ControlConnectionId,
-    /// Unix-millisecond access-lease expiry advertised by the server.
-    pub access_expires_at: i64,
 }
 
-/// A bounded replay batch sent during synchronization.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct SyncReplay {
-    /// GEID of the first event in `events`.
-    pub from_geid: Geid,
-    /// GEID of the last event in `events`.
-    pub to_geid: Geid,
-    /// Recipient-visible state events in increasing GEID order.
-    pub events: Vec<StateEvent>,
+/// Acknowledgement for `voice.leave`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceLeaveAck {
+    /// Session ID that was left, if any.
+    pub voice_session_id: Option<VoiceSessionId>,
 }
 
-/// Marks the end of replay and carries the cursor at the replay high-water.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct SyncComplete {
-    /// Authenticated cursor to use for the next reconnect or snapshot.
-    pub cursor: Cursor,
-}
-
-/// Tells the client to fetch a complete HTTP snapshot before retrying hello.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct SyncRequired {
-    /// Stable diagnostic reason such as `ring_miss` or `visibility_changed`.
-    pub reason: String,
-}
-
-/// The terminal notice sent before the server closes a revoked socket.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct AuthRevoked {
-    /// Server-selected diagnostic reason.
-    pub reason: String,
-}
-
-/// Latest-only transport diagnostics for one active voice session.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct VoiceStatsData {
-    /// Total c2s packets received by the server for this session.
-    #[serde(default)]
-    pub packets_received: u64,
-    /// Total packets dropped for this session.
-    #[serde(default)]
-    pub packets_dropped: u64,
-    /// Measured packet loss percentage.
-    #[serde(default)]
-    pub packet_loss_percent: f64,
-    /// Estimated session bitrate in bits per second.
-    #[serde(default)]
-    pub bitrate_bps: u64,
-    /// Measured jitter in milliseconds.
-    #[serde(default)]
-    pub jitter_ms: i64,
-    /// Measured round-trip latency in milliseconds.
-    #[serde(default)]
-    pub latency_ms: i64,
-    /// Server-reported congestion classification, when present.
-    #[serde(default)]
-    pub congestion_level: Option<String>,
-}
-
-/// One session-scoped `voice.stats` telemetry frame.
-#[derive(Debug, Clone, PartialEq)]
-pub struct VoiceStats {
-    /// Voice session identifier from `scope.id`.
-    pub session_id: VoiceSessionId,
-    /// Latest diagnostic counters and network measurements.
-    pub data: VoiceStatsData,
-}
-
-/// An unrecognized non-state server frame retained for forward compatibility.
-#[derive(Debug, Clone, PartialEq)]
-pub struct UnknownFrame {
-    /// Wire frame type string.
-    pub frame_type: String,
-    /// Optional command correlation identifier.
-    pub request_id: Option<String>,
-    /// Optional frame class (such as `telemetry`).
-    pub class: Option<String>,
-    /// Optional frame scope object.
-    pub scope: Option<Value>,
-    /// Untyped frame data retained without silently treating it as state.
-    pub data: Value,
-}
-
-/// A parsed server frame with known control/state variants and a raw fallback.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ServerFrame {
-    /// Connection identity and access lease.
-    ConnectionReady(ConnectionReady),
-    /// Ordered replay batch.
-    SyncReplay(SyncReplay),
-    /// Replay completion cursor.
-    SyncComplete(SyncComplete),
-    /// Snapshot replacement request.
-    SyncRequired(SyncRequired),
-    /// One live ordered state event.
+/// Decoded server-to-client Protocol v1 WebSocket frame.
+#[derive(Debug)]
+pub(crate) enum InboundFrame {
+    ConnectionReady {
+        control_connection_id: ControlConnectionId,
+        access_expires_in_ms: i64,
+        #[allow(dead_code)]
+        server_time: i64,
+    },
+    SyncReplay {
+        sync_id: u64,
+        events: Vec<StateEvent>,
+    },
+    SyncComplete {
+        sync_id: u64,
+        cursor: Cursor,
+        stream_epoch: StreamEpoch,
+        geid: Geid,
+        state_version: StateVersion,
+    },
+    SyncRequired {
+        sync_id: u64,
+        reason: String,
+        jitter_ms: u64,
+    },
     StateEvent(StateEvent),
-    /// Successful request-correlated command result.
-    CommandOk(crate::CommandAck),
-    /// Failed request-correlated command result.
-    CommandError(CommandError),
-    /// Terminal authentication revocation notice.
-    AuthRevoked(AuthRevoked),
-    /// Session-scoped voice transport telemetry.
+    CommandOk {
+        request_id: String,
+        command_type: String,
+        data: serde_json::Value,
+    },
+    CommandError {
+        request_id: String,
+        error: Box<ProtocolError>,
+    },
+    AuthRevoked {
+        reason: AuthRevokedReason,
+    },
     VoiceStats(VoiceStats),
-    /// Unknown telemetry or future control frame.
-    Unknown(UnknownFrame),
+    Unknown,
 }
 
-#[derive(Debug, Deserialize)]
-struct Envelope {
-    #[serde(rename = "type")]
-    frame_type: String,
-    #[serde(default)]
-    request_id: Option<String>,
-    #[serde(default)]
-    class: Option<String>,
-    #[serde(default)]
-    scope: Option<Value>,
-    #[serde(default)]
-    data: Value,
-}
-
-#[derive(Debug, Deserialize)]
-struct SessionScope {
-    #[serde(rename = "type")]
-    kind: String,
-    id: VoiceSessionId,
-}
-
-#[derive(Debug, Deserialize)]
-struct CommandOkData {
-    command_type: String,
-    #[serde(default)]
-    command_id: Option<String>,
-    #[serde(default)]
-    expires_at: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CommandErrorData {
-    command_type: String,
-    code: i64,
-    message: String,
-    retryable: bool,
-}
-
-/// Parses one server text frame and validates its known wire shape.
-///
-/// Unknown frame types are returned as [`ServerFrame::Unknown`] so future
-/// telemetry does not get mistaken for ordered state. Unknown `state.*`
-/// frames are rejected by the connection layer because state evolution must
-/// force a snapshot rather than silently diverge.
-///
-/// # Errors
-///
-/// Returns [`RealtimeError::Json`] for invalid JSON and
-/// [`RealtimeError::Protocol`] for a known frame with invalid data.
-pub fn parse_server_frame(payload: &str) -> Result<ServerFrame, RealtimeError> {
-    let raw: Value =
-        serde_json::from_str(payload).map_err(|error| RealtimeError::Json(error.to_string()))?;
-    let envelope: Envelope = serde_json::from_value(raw.clone())
-        .map_err(|error| RealtimeError::Json(error.to_string()))?;
-    match envelope.frame_type.as_str() {
-        "connection.ready" => {
-            decode(envelope.data, "connection.ready").map(ServerFrame::ConnectionReady)
-        }
-        "sync.replay" => decode(envelope.data, "sync.replay").map(ServerFrame::SyncReplay),
-        "sync.complete" => decode(envelope.data, "sync.complete").map(ServerFrame::SyncComplete),
-        "sync.required" => decode(envelope.data, "sync.required").map(ServerFrame::SyncRequired),
-        "state.event" => {
-            let event: StateEvent = decode(raw, "state.event")?;
-            Ok(ServerFrame::StateEvent(event))
-        }
-        "command.ok" => {
-            let request_id = required_request_id(envelope.request_id, "command.ok")?;
-            let data: CommandOkData = decode(envelope.data, "command.ok")?;
-            Ok(ServerFrame::CommandOk(crate::CommandAck {
-                request_id,
-                command_type: data.command_type,
-                command_id: data.command_id,
-                expires_at: data.expires_at,
-            }))
-        }
-        "command.error" => {
-            let request_id = required_request_id(envelope.request_id, "command.error")?;
-            let data: CommandErrorData = decode(envelope.data, "command.error")?;
-            Ok(ServerFrame::CommandError(CommandError {
-                request_id,
-                command_type: data.command_type,
-                code: data.code,
-                message: data.message,
-                retryable: data.retryable,
-            }))
-        }
-        "auth.revoked" => decode(envelope.data, "auth.revoked").map(ServerFrame::AuthRevoked),
-        "voice.stats" if envelope.class.as_deref() == Some("telemetry") => {
-            if let Some(scope_value) = envelope.scope.clone()
-                && let Ok(scope) = serde_json::from_value::<SessionScope>(scope_value)
-                && scope.kind == "session"
-            {
-                let data: VoiceStatsData = decode(envelope.data, "voice.stats")?;
-                return Ok(ServerFrame::VoiceStats(VoiceStats {
-                    session_id: scope.id,
-                    data,
-                }));
-            }
-            Ok(ServerFrame::Unknown(UnknownFrame {
-                frame_type: "voice.stats".to_owned(),
-                request_id: envelope.request_id,
-                class: envelope.class,
-                scope: envelope.scope,
-                data: envelope.data,
-            }))
-        }
-        frame_type => Ok(ServerFrame::Unknown(UnknownFrame {
-            frame_type: frame_type.to_owned(),
-            request_id: envelope.request_id,
-            class: envelope.class,
-            scope: envelope.scope,
-            data: envelope.data,
-        })),
+pub(crate) fn encode_sync_hello(
+    sync_id: u64,
+    cursor: &Cursor,
+    initial_presence: Option<&Presence>,
+) -> String {
+    #[derive(Serialize)]
+    struct Data<'a> {
+        sync_id: u64,
+        cursor: &'a Cursor,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        initial_presence: Option<&'a Presence>,
     }
+    #[derive(Serialize)]
+    struct Frame<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        data: Data<'a>,
+    }
+    serde_json::to_string(&Frame {
+        kind: "sync.hello",
+        data: Data {
+            sync_id,
+            cursor,
+            initial_presence,
+        },
+    })
+    .expect("sync.hello serialization cannot fail")
 }
 
-/// Encodes a `sync.hello` frame with an opaque cursor.
-pub(crate) fn encode_sync_hello(cursor: &Cursor) -> Result<String, RealtimeError> {
-    encode_json(&serde_json::json!({
-        "type": "sync.hello",
-        "data": { "cursor": cursor.as_str() }
-    }))
-}
-
-/// Encodes a request-correlated presence command without changing its payload.
-pub(crate) fn encode_presence_set(
-    request_id: &str,
-    command: &crate::PresenceCommand,
-) -> Result<String, RealtimeError> {
-    encode_json(&serde_json::json!({
-        "type": "presence.set",
-        "request_id": request_id,
-        "data": command,
-    }))
-}
-
-/// Encodes a request-correlated access-lease update without exposing a
-/// refresh token to the WebSocket transport.
-pub(crate) fn encode_auth_update(
-    request_id: &str,
-    access_token: &crate::AccessToken,
-) -> Result<String, RealtimeError> {
-    encode_json(&serde_json::json!({
+pub(crate) fn encode_auth_update(request_id: &str, token: &str) -> String {
+    serde_json::json!({
         "type": "auth.update",
         "request_id": request_id,
-        "data": { "access_token": access_token.as_str() },
-    }))
+        "data": { "token": token }
+    })
+    .to_string()
 }
 
-/// Deserializes one known frame body and annotates failures with its type.
-fn decode<T: for<'de> Deserialize<'de>>(data: Value, frame_type: &str) -> Result<T, RealtimeError> {
-    serde_json::from_value(data)
-        .map_err(|error| RealtimeError::Protocol(format!("{frame_type} data is invalid: {error}")))
+pub(crate) fn encode_presence_set(request_id: &str, presence: &Presence) -> String {
+    serde_json::json!({
+        "type": "presence.set",
+        "request_id": request_id,
+        "data": presence
+    })
+    .to_string()
 }
 
-/// Validates the bounded request ID carried by a result-bearing frame.
-fn required_request_id(
-    request_id: Option<String>,
-    frame_type: &str,
-) -> Result<String, RealtimeError> {
-    let request_id = request_id
-        .ok_or_else(|| RealtimeError::Protocol(format!("{frame_type} is missing request_id")))?;
-    if !valid_request_id(&request_id) {
-        return Err(RealtimeError::Protocol(format!(
-            "{frame_type} has an invalid request_id"
-        )));
+pub(crate) fn encode_voice_join(
+    request_id: &str,
+    channel_id: Snowflake,
+    force_new: bool,
+) -> String {
+    serde_json::json!({
+        "type": "voice.join",
+        "request_id": request_id,
+        "data": {
+            "channel_id": channel_id,
+            "force_new": force_new,
+        }
+    })
+    .to_string()
+}
+
+pub(crate) fn encode_voice_attach(request_id: &str, voice_session_id: VoiceSessionId) -> String {
+    serde_json::json!({
+        "type": "voice.attach",
+        "request_id": request_id,
+        "data": {
+            "voice_session_id": voice_session_id,
+        }
+    })
+    .to_string()
+}
+
+pub(crate) fn encode_voice_leave(
+    request_id: &str,
+    voice_session_id: Option<VoiceSessionId>,
+) -> String {
+    let data = match voice_session_id {
+        Some(id) => serde_json::json!({ "voice_session_id": id }),
+        None => serde_json::json!({}),
+    };
+    serde_json::json!({
+        "type": "voice.leave",
+        "request_id": request_id,
+        "data": data
+    })
+    .to_string()
+}
+
+pub(crate) fn decode_inbound_frame(text: &str) -> Result<InboundFrame, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct RawFrame {
+        #[serde(rename = "type")]
+        kind: String,
+        #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
+        data: serde_json::Value,
     }
-    Ok(request_id)
+    let raw: RawFrame = serde_json::from_str(text)?;
+    match raw.kind.as_str() {
+        "connection.ready" => {
+            #[derive(Deserialize)]
+            struct Data {
+                control_connection_id: ControlConnectionId,
+                access_expires_in_ms: i64,
+                #[serde(default)]
+                server_time: i64,
+            }
+            let d: Data = serde_json::from_value(raw.data)?;
+            Ok(InboundFrame::ConnectionReady {
+                control_connection_id: d.control_connection_id,
+                access_expires_in_ms: d.access_expires_in_ms,
+                server_time: d.server_time,
+            })
+        }
+        "sync.replay" => {
+            #[derive(Deserialize)]
+            struct Data {
+                sync_id: u64,
+                #[serde(default)]
+                events: Vec<StateEvent>,
+            }
+            let d: Data = serde_json::from_value(raw.data)?;
+            Ok(InboundFrame::SyncReplay {
+                sync_id: d.sync_id,
+                events: d.events,
+            })
+        }
+        "sync.complete" => {
+            #[derive(Deserialize)]
+            struct Data {
+                sync_id: u64,
+                cursor: Cursor,
+                stream_epoch: StreamEpoch,
+                geid: Geid,
+                state_version: StateVersion,
+            }
+            let d: Data = serde_json::from_value(raw.data)?;
+            Ok(InboundFrame::SyncComplete {
+                sync_id: d.sync_id,
+                cursor: d.cursor,
+                stream_epoch: d.stream_epoch,
+                geid: d.geid,
+                state_version: d.state_version,
+            })
+        }
+        "sync.required" => {
+            #[derive(Deserialize)]
+            struct Data {
+                #[serde(default)]
+                sync_id: u64,
+                reason: String,
+                #[serde(default)]
+                jitter_ms: u64,
+            }
+            let d: Data = serde_json::from_value(raw.data)?;
+            Ok(InboundFrame::SyncRequired {
+                sync_id: d.sync_id,
+                reason: d.reason,
+                jitter_ms: d.jitter_ms,
+            })
+        }
+        "state.event" => Ok(InboundFrame::StateEvent(serde_json::from_value(raw.data)?)),
+        "command.ok" => {
+            let request_id = raw.request_id.unwrap_or_default();
+            let command_type = raw
+                .data
+                .get("command_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            Ok(InboundFrame::CommandOk {
+                request_id,
+                command_type,
+                data: raw.data,
+            })
+        }
+        "command.error" => {
+            #[derive(Deserialize)]
+            struct Data {
+                code: ErrorCode,
+                #[serde(default)]
+                message: String,
+                #[serde(default)]
+                retryable: bool,
+                #[serde(default)]
+                fields: BTreeMap<String, String>,
+                #[serde(default)]
+                details: serde_json::Value,
+            }
+            let d: Data = serde_json::from_value(raw.data)?;
+            Ok(InboundFrame::CommandError {
+                request_id: raw.request_id.unwrap_or_default(),
+                error: Box::new(ProtocolError {
+                    code: d.code,
+                    message: d.message,
+                    retryable: d.retryable,
+                    fields: d.fields,
+                    details: d.details,
+                    retry_after: None,
+                }),
+            })
+        }
+        "auth.revoked" => {
+            #[derive(Deserialize)]
+            struct Data {
+                reason: AuthRevokedReason,
+            }
+            let d: Data = serde_json::from_value(raw.data)?;
+            Ok(InboundFrame::AuthRevoked { reason: d.reason })
+        }
+        "voice.stats" => Ok(InboundFrame::VoiceStats(serde_json::from_value(raw.data)?)),
+        _ => Ok(InboundFrame::Unknown),
+    }
 }
 
-/// Checks the server's bounded request identifier grammar.
-fn valid_request_id(request_id: &str) -> bool {
-    (16..=64).contains(&request_id.len())
-        && request_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+pub(crate) fn parse_presence_set_ack(
+    data: serde_json::Value,
+) -> Result<PresenceSetAck, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Wire {
+        command_id: CommandId,
+    }
+    let w: Wire = serde_json::from_value(data)?;
+    Ok(PresenceSetAck {
+        command_id: w.command_id,
+    })
 }
 
-/// Serializes a client frame while preserving the transport error boundary.
-fn encode_json(value: &Value) -> Result<String, RealtimeError> {
-    serde_json::to_string(value).map_err(|error| RealtimeError::Json(error.to_string()))
+pub(crate) fn parse_auth_update_ack(
+    data: serde_json::Value,
+) -> Result<AuthUpdateAck, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Wire {
+        access_expires_in_ms: i64,
+        #[serde(default)]
+        server_time: i64,
+    }
+    let w: Wire = serde_json::from_value(data)?;
+    Ok(AuthUpdateAck {
+        access_expires_in_ms: w.access_expires_in_ms,
+        server_time: w.server_time,
+    })
+}
+
+pub(crate) fn parse_voice_join_ack(
+    data: serde_json::Value,
+) -> Result<VoiceJoinAck, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Wire {
+        action: VoiceJoinAction,
+        voice_session_id: VoiceSessionId,
+        channel_id: Snowflake,
+        encrypted: bool,
+        #[serde(default)]
+        key: Option<String>,
+        max_payload: usize,
+        expires_at: i64,
+        #[serde(default)]
+        warning: Option<String>,
+    }
+    let w: Wire = serde_json::from_value(data)?;
+    Ok(VoiceJoinAck {
+        action: w.action,
+        voice_session_id: w.voice_session_id,
+        channel_id: w.channel_id,
+        encrypted: w.encrypted,
+        key_b64: w.key.map(SecretString::new),
+        max_payload: w.max_payload,
+        expires_at: w.expires_at,
+        warning: w.warning,
+    })
+}
+
+pub(crate) fn parse_voice_attach_ack(
+    data: serde_json::Value,
+) -> Result<VoiceAttachAck, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Wire {
+        voice_session_id: VoiceSessionId,
+        channel_id: Snowflake,
+        voice_authority_generation: VoiceAuthorityGeneration,
+        control_connection_id: ControlConnectionId,
+    }
+    let w: Wire = serde_json::from_value(data)?;
+    Ok(VoiceAttachAck {
+        voice_session_id: w.voice_session_id,
+        channel_id: w.channel_id,
+        voice_authority_generation: w.voice_authority_generation,
+        control_connection_id: w.control_connection_id,
+    })
+}
+
+pub(crate) fn parse_voice_leave_ack(
+    data: serde_json::Value,
+) -> Result<VoiceLeaveAck, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Wire {
+        #[serde(default)]
+        voice_session_id: Option<VoiceSessionId>,
+    }
+    let w: Wire = serde_json::from_value(data)?;
+    Ok(VoiceLeaveAck {
+        voice_session_id: w.voice_session_id,
+    })
 }
