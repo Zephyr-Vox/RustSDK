@@ -1,5 +1,6 @@
 use std::{
     error::Error as StdError,
+    fmt,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
@@ -72,7 +73,10 @@ impl UploadProgress {
 }
 
 /// Low-level HTTP request passed to an [`HttpTransport`].
-#[derive(Debug, Clone)]
+///
+/// [`fmt::Debug`] redacts `Authorization` header values and omits raw body bytes
+/// so tokens and passwords never leak into diagnostic logs.
+#[derive(Clone)]
 pub struct HttpRequest {
     /// HTTP method.
     pub method: HttpMethod,
@@ -82,6 +86,28 @@ pub struct HttpRequest {
     pub headers: Vec<(String, String)>,
     /// Optional request body bytes (`Bytes` clones in O(1)).
     pub body: Option<Bytes>,
+}
+
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                if k.eq_ignore_ascii_case("authorization") {
+                    (k.as_str(), "<redacted>")
+                } else {
+                    (k.as_str(), v.as_str())
+                }
+            })
+            .collect();
+        f.debug_struct("HttpRequest")
+            .field("method", &self.method)
+            .field("url", &self.url.as_str())
+            .field("headers", &redacted_headers)
+            .field("body_len", &self.body.as_ref().map(Bytes::len))
+            .finish()
+    }
 }
 
 impl HttpRequest {
@@ -123,7 +149,7 @@ pub trait HttpTransport: Send + Sync {
         Box::pin(async move {
             let response = self.send(request).await?;
             if let Some(tx) = progress {
-                let _ = tx.send(UploadProgress {
+                tx.send_replace(UploadProgress {
                     sent_bytes: total,
                     total_bytes: total,
                 });
@@ -175,15 +201,16 @@ impl ReqwestTransport {
         &self,
         request: &HttpRequest,
         progress: Option<watch::Sender<UploadProgress>>,
-    ) -> Result<HttpResponse, reqwest::Error> {
+    ) -> Result<HttpResponse, ExecuteError> {
         let mut headers = HeaderMap::with_capacity(request.headers.len());
         for (name, value) in &request.headers {
-            if let (Ok(hname), Ok(hval)) = (
-                HeaderName::from_bytes(name.as_bytes()),
-                HeaderValue::from_str(value),
-            ) {
-                headers.append(hname, hval);
-            }
+            let hname = HeaderName::from_bytes(name.as_bytes()).map_err(|err| {
+                ExecuteError::InvalidRequest(format!("invalid HTTP header name `{name}`: {err}"))
+            })?;
+            let hval = HeaderValue::from_str(value).map_err(|err| {
+                ExecuteError::InvalidRequest(format!("invalid HTTP header value for `{name}`: {err}"))
+            })?;
+            headers.append(hname, hval);
         }
 
         let mut builder = self
@@ -212,7 +239,7 @@ impl ReqwestTransport {
             }
         }
 
-        let response = builder.send().await?;
+        let response = builder.send().await.map_err(ExecuteError::Reqwest)?;
         let status = response.status().as_u16();
         let resp_headers = response
             .headers()
@@ -223,36 +250,55 @@ impl ReqwestTransport {
                     .map(|val| (k.as_str().to_owned(), val.to_owned()))
             })
             .collect();
-        let resp_body = response.bytes().await?;
+        let resp_body = response.bytes().await.map_err(ExecuteError::Reqwest)?;
         Ok(HttpResponse {
             status,
             headers: resp_headers,
             body: resp_body,
         })
     }
+
+    async fn execute_with_stale_retry(
+        &self,
+        request: &HttpRequest,
+        progress: Option<watch::Sender<UploadProgress>>,
+    ) -> Result<HttpResponse, HttpError> {
+        match self.execute_once(request, progress.clone()).await {
+            Ok(resp) => Ok(resp),
+            Err(ExecuteError::InvalidRequest(msg)) => Err(HttpError::InvalidRequest(msg)),
+            Err(ExecuteError::Reqwest(err)) => {
+                if let Some(tls_err) = map_tls_error(&err) {
+                    return Err(tls_err);
+                }
+                if request.is_retryable_on_stale_connection() && is_stale_connection_error(&err) {
+                    return self
+                        .execute_once(request, progress)
+                        .await
+                        .map_err(ExecuteError::into_http_error);
+                }
+                Err(map_reqwest_error(err))
+            }
+        }
+    }
+}
+
+enum ExecuteError {
+    InvalidRequest(String),
+    Reqwest(reqwest::Error),
+}
+
+impl ExecuteError {
+    fn into_http_error(self) -> HttpError {
+        match self {
+            Self::InvalidRequest(msg) => HttpError::InvalidRequest(msg),
+            Self::Reqwest(err) => map_reqwest_error(err),
+        }
+    }
 }
 
 impl HttpTransport for ReqwestTransport {
     fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, HttpError>> {
-        Box::pin(async move {
-            match self.execute_once(&request, None).await {
-                Ok(resp) => Ok(resp),
-                Err(err) => {
-                    if let Some(tls_err) = map_tls_error(&err) {
-                        return Err(tls_err);
-                    }
-                    // Retry once on stale pooled connection reset for safe/idempotent requests.
-                    if request.is_retryable_on_stale_connection() && is_stale_connection_error(&err)
-                    {
-                        return self
-                            .execute_once(&request, None)
-                            .await
-                            .map_err(map_reqwest_error);
-                    }
-                    Err(map_reqwest_error(err))
-                }
-            }
-        })
+        Box::pin(async move { self.execute_with_stale_retry(&request, None).await })
     }
 
     fn send_with_progress(
@@ -260,11 +306,7 @@ impl HttpTransport for ReqwestTransport {
         request: HttpRequest,
         progress: Option<watch::Sender<UploadProgress>>,
     ) -> BoxFuture<'_, Result<HttpResponse, HttpError>> {
-        Box::pin(async move {
-            self.execute_once(&request, progress)
-                .await
-                .map_err(map_reqwest_error)
-        })
+        Box::pin(async move { self.execute_with_stale_retry(&request, progress).await })
     }
 }
 
@@ -285,14 +327,15 @@ fn map_reqwest_error(err: reqwest::Error) -> HttpError {
 }
 
 fn is_stale_connection_error(err: &reqwest::Error) -> bool {
-    if err.is_timeout() {
+    if err.is_timeout() || err.is_connect() {
         return false;
     }
-    let msg = err.to_string();
-    err.is_request()
-        || msg.contains("connection closed before message completed")
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("connection closed before message completed")
         || msg.contains("connection reset")
         || msg.contains("broken pipe")
+        || msg.contains("unexpected eof")
+        || msg.contains("closed before")
 }
 
 struct ProgressBody {

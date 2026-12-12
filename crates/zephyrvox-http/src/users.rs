@@ -155,7 +155,7 @@ impl<'a> UserApi<'a> {
             .client
             .send_no_content_authed(HttpMethod::Post, "me/password", Some(&body), None, true)
             .await?;
-        let _ = self.client.clear_tokens().await;
+        self.client.clear_tokens().await?;
         Ok(resp)
     }
 
@@ -224,7 +224,12 @@ impl<'a> UserApi<'a> {
         avatar_base_path: &str,
         filename: &str,
     ) -> Result<AvatarBytes, HttpError> {
-        if filename.is_empty() || filename.contains('/') || filename.contains("..") {
+        if filename.is_empty()
+            || filename.contains("..")
+            || !filename
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
             return Err(HttpError::InvalidRequest(
                 "avatar filename must be a bare object name".to_owned(),
             ));

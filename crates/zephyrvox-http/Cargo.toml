@@ -15,6 +15,5 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 url.workspace = true
-zeroize.workspace = true
 zephyrvox-types = { path = "../zephyrvox-types" }
 zephyrvox-wire = { path = "../zephyrvox-wire" }

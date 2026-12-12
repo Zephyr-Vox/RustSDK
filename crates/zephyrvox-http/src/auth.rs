@@ -192,11 +192,8 @@ impl<'a> AuthApi<'a> {
         }
         #[derive(Deserialize)]
         struct WireResp {
-            access_token: String,
-            refresh_token: String,
-            access_expires_in_ms: i64,
-            access_expires_at: i64,
-            server_time: i64,
+            #[serde(flatten)]
+            tokens: crate::client::WireTokens,
             user: UserSummary,
         }
 
@@ -209,14 +206,7 @@ impl<'a> AuthApi<'a> {
             .client
             .send_json_public(HttpMethod::Post, "auth/login", Some(&body), false)
             .await?;
-        let tokens = TokenPair::from_wire(
-            resp.data.access_token,
-            resp.data.refresh_token,
-            resp.data.access_expires_in_ms,
-            resp.data.access_expires_at,
-            resp.data.server_time,
-        )
-        .map_err(|err| HttpError::InvalidResponse(err.to_string()))?;
+        let tokens = resp.data.tokens.into_token_pair()?;
 
         self.client.install_tokens(tokens.clone()).await?;
         Ok(ApiResponse {
@@ -235,17 +225,11 @@ impl<'a> AuthApi<'a> {
     }
 
     /// Logs out the current session (`POST /api/v1/auth/logout`) and safely clears local
-    /// credentials via CAS even if the network is unreachable or the session already expired.
+    /// credentials via session-epoch CAS even if the session already expired.
     pub async fn logout(&self) -> Result<(), HttpError> {
-        let snapshot = match self.client.current_access_token().await {
-            Ok((_, generation)) => {
-                let pair = self.client.current_token_pair().await?;
-                pair.map(|p| (p.refresh_token().clone(), generation))
-            }
-            Err(HttpError::AuthRequired) => return Ok(()),
-            Err(err) => return Err(err),
-        };
-        let Some((refresh_token, generation)) = snapshot else {
+        let Some((refresh_token, session_epoch)) =
+            self.client.snapshot_refresh_for_logout().await?
+        else {
             return Ok(());
         };
 
@@ -256,20 +240,20 @@ impl<'a> AuthApi<'a> {
         let body = Wire {
             refresh_token: refresh_token.as_str(),
         };
-        let result: Result<ApiResponse<serde_json::Value>, HttpError> = self
+        let result = self
             .client
-            .send_json_public(HttpMethod::Post, "auth/logout", Some(&body), false)
+            .send_no_content_public(HttpMethod::Post, "auth/logout", Some(&body), false)
             .await;
 
-        // Always CAS-clear the snapshotted generation so offline logout never leaves
-        // stale tokens behind, while never clobbering a concurrent fresh login.
-        self.client.clear_tokens_if_generation(generation).await;
+        // Always CAS-clear the snapshotted session epoch so offline logout never leaves
+        // stale tokens behind, even if an in-flight refresh rotated the token, while never
+        // clobbering a concurrent fresh login.
+        self.client.clear_tokens_if_session(session_epoch).await;
 
         match result {
             Ok(_) => Ok(()),
-            // Best-effort offline / already-expired logout is considered clean.
-            Err(HttpError::Api { status: 204 | 401, .. }) => Ok(()),
-            Err(HttpError::InvalidResponse(_)) => Ok(()),
+            // Already-expired / already-revoked server session is a clean logout.
+            Err(HttpError::Api { status: 401, .. }) => Ok(()),
             Err(err) => Err(err),
         }
     }
