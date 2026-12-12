@@ -1,10 +1,11 @@
-//! Tokio-first UDP voice transport for already-negotiated CommunityServer
-//! sessions.
+//! ZVX1 Protocol v1 UDP voice transport for ZephyrVox.
 //!
-//! The crate owns only the media-plane lifecycle. HTTP creates and revokes a
-//! business voice session; callers pass the validated join result through
-//! [`VoiceSessionConfig`]. The transport never creates a server session,
-//! performs codec work, or silently rejoins after a control-plane teardown.
+//! Provides zero-allocation packet encoding/decoding, HKDF-derived AES-256-GCM
+//! encryption, deterministic two-way path confirmation (`PING` ->
+//! `PATH_CHALLENGE` -> `PATH_RESPONSE` -> `PATH_CONFIRMED`), seamless
+//! in-worker socket migration preserving strictly monotonic nonces, and
+//! debounced low-frequency [`zephyrvox_types::ActiveVoiceStreams`] projections
+//! for native GUI rendering.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -12,19 +13,15 @@
 mod codec;
 mod config;
 mod crypto;
-mod decode;
 mod error;
-mod lifecycle;
 mod replay;
 mod session;
 mod worker;
 
-pub use codec::PacketCodec;
-pub use config::{SessionKey, SessionKeyCache, VoiceSessionConfig};
-pub use crypto::nonce_for;
-pub use decode::{DecodedPacket, PacketControl, RevocationReason};
+pub use codec::{DecodedS2C, PacketCodec};
+#[cfg(any(test, feature = "test-helpers"))]
+pub use codec::DecodedC2S;
+pub use config::VoiceSessionConfig;
+pub use crypto::{SessionKey, nonce_for};
 pub use error::{PacketError, VoiceError};
-pub use lifecycle::VoiceStatus;
 pub use session::VoiceSession;
-
-pub use zephyrvox_types::{InboundMedia, MediaFrame, OutboundMedia, StreamTypeId};

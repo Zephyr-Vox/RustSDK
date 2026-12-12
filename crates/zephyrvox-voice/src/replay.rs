@@ -1,8 +1,4 @@
-/// The 128-packet sliding window used for server-to-client UDP sequences.
-///
-/// Voice media may arrive out of order, so the client accepts unseen packets
-/// below the high-water mark while rejecting duplicates and packets that have
-/// fallen outside the bounded window.
+/// 128-packet sliding anti-replay window for server-to-client UDP transport sequences.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ReplayWindow {
     high: u64,
@@ -10,7 +6,7 @@ pub(crate) struct ReplayWindow {
 }
 
 impl ReplayWindow {
-    /// Returns whether a sequence is new without changing the window.
+    /// Checks whether `sequence` is unseen and within the 128-packet window without mutating state.
     pub(crate) fn would_accept(&self, sequence: u64) -> bool {
         if sequence == 0 {
             return false;
@@ -22,12 +18,12 @@ impl ReplayWindow {
         if offset >= 128 {
             return false;
         }
-        let word = offset / 64;
+        let word = (offset / 64) as usize;
         let bit = offset % 64;
-        self.bits[word as usize] & (1_u64 << bit) == 0
+        self.bits[word] & (1_u64 << bit) == 0
     }
 
-    /// Accepts a new sequence and advances the window when necessary.
+    /// Marks `sequence` as seen and advances the window if needed.
     pub(crate) fn accept(&mut self, sequence: u64) -> bool {
         if !self.would_accept(sequence) {
             return false;
@@ -48,7 +44,6 @@ impl ReplayWindow {
         true
     }
 
-    /// Shifts the bitmap when a new high-water sequence advances the window.
     fn shift_left(&mut self, shift: u32) {
         match shift {
             0 => {}
@@ -60,7 +55,7 @@ impl ReplayWindow {
                 self.bits[1] = self.bits[0] << (shift - 64);
                 self.bits[0] = 0;
             }
-            _ => unreachable!("large replay shifts are handled by accept"),
+            _ => unreachable!("large shifts handled by accept"),
         }
     }
 }

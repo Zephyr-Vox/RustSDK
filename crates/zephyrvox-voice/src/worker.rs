@@ -1,438 +1,511 @@
 use std::{
-    collections::HashMap,
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 
 use tokio::{
-    net::{UdpSocket, lookup_host},
+    net::UdpSocket,
     sync::{broadcast, mpsc, oneshot, watch},
-    time::{self, Instant},
+    time::{Instant, Interval, MissedTickBehavior},
 };
-
-use crate::{
-    PacketCodec, PacketControl, RevocationReason, SessionKeyCache, VoiceError, VoiceStatus,
-    replay::ReplayWindow,
+use zephyrvox_types::{
+    ActiveVoiceStreams, InboundMedia, OutboundMedia, Snowflake, StreamTypeId, VoiceStatus,
+    VoiceTransportMetrics,
 };
-use bytes::Bytes;
-use zephyrvox_types::{InboundMedia, StreamTypeId, VoiceEndpoint, VoiceSessionId};
-use zephyrvox_wire::{MAX_PACKET_SIZE, PATH_TOKEN_SIZE};
+use zephyrvox_wire::UDP_MAX_PACKET_SIZE;
 
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
-const RECEIVE_BUFFER_SIZE: usize = MAX_PACKET_SIZE + 256;
+use crate::{DecodedS2C, PacketCodec, VoiceSessionConfig, replay::ReplayWindow};
 
-/// Shared state retained by the public session handle and its worker task.
-pub(crate) struct SessionInner {
-    pub(crate) session_id: VoiceSessionId,
-    pub(crate) endpoint: VoiceEndpoint,
-    pub(crate) expires_at: i64,
-    pub(crate) encrypted: bool,
-    pub(crate) max_payload: usize,
+pub(crate) enum WorkerControl {
+    /// Gracefully send BYE and stop the worker.
+    Close(Option<oneshot::Sender<()>>),
+    /// Force immediate path rebind/migration (e.g., OS network change).
+    Migrate,
+}
+
+pub(crate) struct WorkerChannels {
+    pub(crate) outbound_rx: mpsc::Receiver<OutboundMedia>,
+    pub(crate) control_rx: mpsc::Receiver<WorkerControl>,
+    pub(crate) inbound_tx: broadcast::Sender<InboundMedia>,
     pub(crate) status_tx: watch::Sender<VoiceStatus>,
-    pub(crate) media_tx: std::sync::Mutex<Option<broadcast::Sender<InboundMedia>>>,
-    pub(crate) media_rx: tokio::sync::Mutex<broadcast::Receiver<InboundMedia>>,
-    pub(crate) command_tx: mpsc::Sender<SessionCommand>,
-    pub(crate) stop_tx: watch::Sender<Option<Termination>>,
-    pub(crate) key_cache: Option<SessionKeyCache>,
-    pub(crate) allowed_stream_types: [bool; 256],
+    pub(crate) metrics_tx: watch::Sender<VoiceTransportMetrics>,
+    pub(crate) active_streams_tx: watch::Sender<ActiveVoiceStreams>,
 }
 
-/// One bounded command sent from a public handle to the UDP worker.
-pub(crate) enum SessionCommand {
-    /// Encoded media awaiting sequence allocation and a UDP write.
-    Send {
-        /// Registered media stream type.
-        stream_type: StreamTypeId,
-        /// Owned encoded codec payload.
-        payload: Bytes,
-        /// Completion channel for the UDP write.
-        response: oneshot::Sender<Result<(), VoiceError>>,
-    },
-}
-
-/// A lifecycle stop request delivered to the worker through a watch channel.
-#[derive(Clone, Copy)]
-pub(crate) enum Termination {
-    /// Host-requested orderly close.
-    Close,
-    /// Non-revocation control or transport disconnect.
-    Disconnect,
-    /// Explicit server/control-plane revocation.
-    Revoke(RevocationReason),
-}
-
-/// Mutable command state grouped so sequence allocation and cancellation are
-/// passed through the worker as one short-lived borrow.
-struct SendState<'a> {
-    /// Stop signal observed while a UDP write is pending.
-    stop_rx: &'a mut watch::Receiver<Option<Termination>>,
-    /// Next client-to-server transport sequence.
-    transport_sequence: &'a mut u64,
-    /// Per-stream channel sequence counters.
-    channel_sequences: &'a mut HashMap<u8, u16>,
-    /// Time at which the last client packet was written.
-    last_outbound: &'a mut Instant,
-}
-
-/// Resolves an advertised endpoint and connects an ephemeral local UDP socket.
-pub(crate) async fn connect_socket(endpoint: &VoiceEndpoint) -> Result<UdpSocket, VoiceError> {
-    let addresses = lookup_host((endpoint.host.as_str(), endpoint.port))
-        .await
-        .map_err(|error| VoiceError::Endpoint(error.to_string()))?;
-    let mut last_error = None;
-    for remote in addresses {
-        let local = if remote.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
-        };
-        let socket = match UdpSocket::bind(local).await {
-            Ok(socket) => socket,
-            Err(error) => {
-                last_error = Some(error);
-                continue;
-            }
-        };
-        match socket.connect(remote).await {
-            Ok(()) => return Ok(socket),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(VoiceError::Endpoint(
-        last_error
-            .map(|error| error.to_string())
-            .unwrap_or_else(|| "voice endpoint resolved to no addresses".to_owned()),
-    ))
-}
-
-/// Runs one socket generation until close, revocation, receive failure, or
-/// task cancellation. The worker owns all sequence and socket mutation.
-pub(crate) async fn run(
-    inner: Arc<SessionInner>,
-    socket: UdpSocket,
-    codec: PacketCodec,
-    mut command_rx: mpsc::Receiver<SessionCommand>,
-    mut stop_rx: watch::Receiver<Option<Termination>>,
-    started_tx: oneshot::Sender<Result<(), VoiceError>>,
+/// Runs the single-owner UDP voice transport worker.
+///
+/// All socket I/O, sequence allocation, path validation, in-worker socket
+/// migration, anti-replay tracking, and debounced speaker projection stay on
+/// this single task — zero mutexes and strictly monotonic c2s nonces across
+/// network migrations.
+pub(crate) async fn run_worker(
+    config: VoiceSessionConfig,
+    mut socket: UdpSocket,
+    mut ch: WorkerChannels,
 ) {
-    let mut transport_sequence = 1_u64;
-    let mut channel_sequences = HashMap::new();
-    let mut replay = ReplayWindow::default();
-    let mut last_outbound = Instant::now();
-    if let Err(error) =
-        send_heartbeat(&socket, &codec, &mut transport_sequence, &mut last_outbound).await
-    {
-        finish(&inner, VoiceStatus::Disconnected);
-        let _ = started_tx.send(Err(error));
-        return;
-    }
-    publish_status(&inner, VoiceStatus::Active);
-    let _ = started_tx.send(Ok(()));
+    let codec = PacketCodec::new(config.session_id, config.key.as_ref())
+        .with_max_payload(config.max_payload);
 
-    let heartbeat = time::sleep_until(last_outbound + HEARTBEAT_INTERVAL);
-    tokio::pin!(heartbeat);
-    let mut buffer = vec![0_u8; RECEIVE_BUFFER_SIZE];
+    let start_epoch = Instant::now();
+    let mut next_send_seq: u64 = 1;
+    let mut replay = ReplayWindow::default();
+    let mut metrics = VoiceTransportMetrics {
+        status: VoiceStatus::Connecting,
+        ..Default::default()
+    };
+    let mut send_buf = [0_u8; UDP_MAX_PACKET_SIZE];
+    let mut recv_buf = [0_u8; UDP_MAX_PACKET_SIZE + 1];
+
+    // Validation phase tracking (Connecting / ValidatingPath / Migrating).
+    let mut phase_started = Instant::now();
+    let mut fast_ping_attempts: u8 = 0;
+    let mut last_downlink = Instant::now();
+
+    // Debounced speaker tracking: (StreamTypeId, Snowflake) -> last seen Instant.
+    let mut speaker_seen: BTreeMap<(StreamTypeId, Snowflake), Instant> = BTreeMap::new();
+    let mut published_streams = ActiveVoiceStreams::default();
+
+    // Send initial PING immediately (t = 0ms).
+    if let Err(err) = send_ping(
+        &socket,
+        &codec,
+        &mut next_send_seq,
+        elapsed_ms(start_epoch),
+        &mut send_buf,
+        &mut metrics,
+    )
+    .await
+    {
+        let _ = err;
+    }
+    publish_metrics(&ch, metrics);
+
+    let mut tick: Interval = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut last_ping_sent = Instant::now();
 
     loop {
         tokio::select! {
-            changed = stop_rx.changed() => {
-                if changed.is_err() {
-                    finish(&inner, VoiceStatus::Disconnected);
-                    return;
-                }
-                if let Some(termination) = *stop_rx.borrow() {
-                    let status = match termination {
-                        Termination::Close | Termination::Disconnect => VoiceStatus::Disconnected,
-                        Termination::Revoke(reason) => VoiceStatus::Revoked(reason),
-                    };
-                    finish(&inner, status);
-                    return;
+            biased;
+
+            ctrl = ch.control_rx.recv() => {
+                match ctrl {
+                    Some(WorkerControl::Close(_)) | None => {
+                        // Best-effort graceful BYE control datagram.
+                        if let Ok(len) = codec.encode_bye_into(next_send_seq, &mut send_buf) {
+                            let _ = socket.send(&send_buf[..len]).await;
+                            metrics.packets_sent = metrics.packets_sent.saturating_add(1);
+                        }
+                        set_status(&ch, &mut metrics, VoiceStatus::Closed);
+                        clear_streams(&ch, &mut speaker_seen, &mut published_streams);
+                        if let Some(WorkerControl::Close(Some(tx))) = ctrl {
+                            let _ = tx.send(());
+                        }
+                        return;
+                    }
+                    Some(WorkerControl::Migrate) => {
+                        if begin_migration(
+                            &config,
+                            &mut socket,
+                            &codec,
+                            &mut next_send_seq,
+                            start_epoch,
+                            &mut send_buf,
+                            &mut metrics,
+                            &ch,
+                            &mut phase_started,
+                            &mut fast_ping_attempts,
+                            &mut last_ping_sent,
+                        ).await.is_err() {
+                            set_status(&ch, &mut metrics, VoiceStatus::Unreachable);
+                            clear_streams(&ch, &mut speaker_seen, &mut published_streams);
+                            return;
+                        }
+                    }
                 }
             }
-            command = command_rx.recv() => {
-                let Some(command) = command else {
-                    finish(&inner, VoiceStatus::Disconnected);
+
+            recv = socket.recv(&mut recv_buf) => {
+                let len = match recv {
+                    Ok(n) => n,
+                    Err(err) => {
+                        if is_transient_udp_error(&err) {
+                            continue;
+                        }
+                        // Network interface / route error -> attempt in-worker rebind migration!
+                        if begin_migration(
+                            &config,
+                            &mut socket,
+                            &codec,
+                            &mut next_send_seq,
+                            start_epoch,
+                            &mut send_buf,
+                            &mut metrics,
+                            &ch,
+                            &mut phase_started,
+                            &mut fast_ping_attempts,
+                            &mut last_ping_sent,
+                        ).await.is_err() {
+                            set_status(&ch, &mut metrics, VoiceStatus::Unreachable);
+                            clear_streams(&ch, &mut speaker_seen, &mut published_streams);
+                            return;
+                        }
+                        continue;
+                    }
+                };
+                if len == 0 || len > UDP_MAX_PACKET_SIZE {
+                    metrics.packets_dropped = metrics.packets_dropped.saturating_add(1);
+                    continue;
+                }
+
+                let decoded = match codec.decode_s2c_in_place(&mut recv_buf[..len]) {
+                    Ok(d) => d,
+                    Err(_) => {
+                        metrics.packets_dropped = metrics.packets_dropped.saturating_add(1);
+                        continue;
+                    }
+                };
+                let seq = match &decoded {
+                    DecodedS2C::Pong { transport_seq, .. }
+                    | DecodedS2C::PathChallenge { transport_seq, .. }
+                    | DecodedS2C::Revocation { transport_seq, .. }
+                    | DecodedS2C::PathConfirmed { transport_seq } => *transport_seq,
+                    DecodedS2C::Media(m) => m.transport_seq,
+                };
+                if !replay.accept(seq) {
+                    metrics.packets_dropped = metrics.packets_dropped.saturating_add(1);
+                    continue;
+                }
+
+                last_downlink = Instant::now();
+                metrics.packets_received = metrics.packets_received.saturating_add(1);
+
+                match decoded {
+                    DecodedS2C::PathChallenge { token, .. } => {
+                        if let Ok(n) = codec.encode_path_response_into(next_send_seq, &token, &mut send_buf) {
+                            next_send_seq = next_send_seq.saturating_add(1);
+                            if socket.send(&send_buf[..n]).await.is_ok() {
+                                metrics.packets_sent = metrics.packets_sent.saturating_add(1);
+                            }
+                        }
+                        if metrics.status == VoiceStatus::Connecting {
+                            set_status(&ch, &mut metrics, VoiceStatus::ValidatingPath);
+                        }
+                    }
+                    DecodedS2C::PathConfirmed { .. } => {
+                        if matches!(
+                            metrics.status,
+                            VoiceStatus::Connecting | VoiceStatus::ValidatingPath | VoiceStatus::Migrating
+                        ) {
+                            set_status(&ch, &mut metrics, VoiceStatus::Active);
+                        }
+                    }
+                    DecodedS2C::Pong { client_ts_ms, .. } => {
+                        let now_ms = elapsed_ms(start_epoch);
+                        if now_ms >= client_ts_ms {
+                            metrics.rtt_ms = Some((now_ms - client_ts_ms).min(u64::from(u32::MAX)) as u32);
+                        }
+                        if matches!(
+                            metrics.status,
+                            VoiceStatus::ValidatingPath | VoiceStatus::Migrating
+                        ) {
+                            set_status(&ch, &mut metrics, VoiceStatus::Active);
+                        } else {
+                            publish_metrics(&ch, metrics);
+                        }
+                    }
+                    DecodedS2C::Revocation { reason, .. } => {
+                        set_status(&ch, &mut metrics, VoiceStatus::Revoked(reason));
+                        clear_streams(&ch, &mut speaker_seen, &mut published_streams);
+                        return;
+                    }
+                    DecodedS2C::Media(media) => {
+                        if matches!(
+                            metrics.status,
+                            VoiceStatus::ValidatingPath | VoiceStatus::Migrating
+                        ) {
+                            set_status(&ch, &mut metrics, VoiceStatus::Active);
+                        }
+                        record_speaker(
+                            media.stream_type,
+                            media.speaker_id,
+                            last_downlink,
+                            &mut speaker_seen,
+                            &mut published_streams,
+                            &ch,
+                        );
+                        if ch.inbound_tx.receiver_count() > 0 {
+                            let _ = ch.inbound_tx.send(media);
+                        }
+                    }
+                }
+            }
+
+            outbound = ch.outbound_rx.recv() => {
+                let Some(media) = outbound else {
+                    // All session handles dropped; shut down cleanly.
+                    if let Ok(len) = codec.encode_bye_into(next_send_seq, &mut send_buf) {
+                        let _ = socket.send(&send_buf[..len]).await;
+                    }
+                    set_status(&ch, &mut metrics, VoiceStatus::Closed);
+                    clear_streams(&ch, &mut speaker_seen, &mut published_streams);
                     return;
                 };
-                if !handle_command(
-                    &inner,
-                    &socket,
-                    &codec,
-                    &mut SendState {
-                        stop_rx: &mut stop_rx,
-                        transport_sequence: &mut transport_sequence,
-                        channel_sequences: &mut channel_sequences,
-                        last_outbound: &mut last_outbound,
-                    },
-                    command,
-                ).await {
-                    return;
+                // Only transmit media once the bidirectional path is validated.
+                if metrics.status != VoiceStatus::Active {
+                    continue;
                 }
-                heartbeat.as_mut().reset(last_outbound + HEARTBEAT_INTERVAL);
-            }
-            received = socket.recv(&mut buffer) => {
-                match received {
-                    Ok(length) => {
-                        match handle_inbound(&inner, &codec, &mut replay, &buffer[..length]) {
-                            InboundAction::Continue => {}
-                            InboundAction::Stop => return,
-                            InboundAction::SendPathResponse(token) => {
-                                let result = tokio::select! {
-                                    biased;
-                                    changed = stop_rx.changed() => {
-                                        finish(&inner, status_after_stop(changed, &stop_rx));
-                                        return;
-                                    }
-                                    result = send_path_response(
-                                        &socket,
-                                        &codec,
-                                        &mut transport_sequence,
-                                        &mut last_outbound,
-                                        &token,
-                                    ) => result,
-                                };
-                                if result.is_err() {
-                                    finish(&inner, VoiceStatus::Disconnected);
-                                    return;
-                                }
-                                heartbeat.as_mut().reset(last_outbound + HEARTBEAT_INTERVAL);
+                if let Ok(len) = codec.encode_media_into(next_send_seq, &media, &mut send_buf) {
+                    next_send_seq = next_send_seq.saturating_add(1);
+                    match socket.send(&send_buf[..len]).await {
+                        Ok(_) => {
+                            metrics.packets_sent = metrics.packets_sent.saturating_add(1);
+                            if let Some(self_id) = config.self_user_id {
+                                record_speaker(
+                                    media.stream_type,
+                                    self_id,
+                                    Instant::now(),
+                                    &mut speaker_seen,
+                                    &mut published_streams,
+                                    &ch,
+                                );
+                            }
+                        }
+                        Err(err) if is_transient_udp_error(&err) => {}
+                        Err(_) => {
+                            if begin_migration(
+                                &config,
+                                &mut socket,
+                                &codec,
+                                &mut next_send_seq,
+                                start_epoch,
+                                &mut send_buf,
+                                &mut metrics,
+                                &ch,
+                                &mut phase_started,
+                                &mut fast_ping_attempts,
+                                &mut last_ping_sent,
+                            ).await.is_err() {
+                                set_status(&ch, &mut metrics, VoiceStatus::Unreachable);
+                                clear_streams(&ch, &mut speaker_seen, &mut published_streams);
+                                return;
                             }
                         }
                     }
-                    Err(_) => {
-                        finish(&inner, VoiceStatus::Disconnected);
-                        return;
-                    }
                 }
             }
-            () = &mut heartbeat => {
-                let result = tokio::select! {
-                    biased;
-                    changed = stop_rx.changed() => {
-                        finish(&inner, status_after_stop(changed, &stop_rx));
+
+            now = tick.tick() => {
+                // 1. Prune expired speakers after hangover window.
+                if !speaker_seen.is_empty() {
+                    let cutoff = now.checked_sub(config.speaker_hangover).unwrap_or(now);
+                    let before_len = speaker_seen.len();
+                    speaker_seen.retain(|_, seen| *seen >= cutoff);
+                    if speaker_seen.len() != before_len {
+                        publish_streams(&ch, &speaker_seen, &mut published_streams);
+                    }
+                }
+
+                // 2. Drive path validation retries, steady PING, and liveness migration.
+                match metrics.status {
+                    VoiceStatus::Connecting | VoiceStatus::ValidatingPath | VoiceStatus::Migrating => {
+                        if now.duration_since(phase_started) >= config.validation_timeout {
+                            set_status(&ch, &mut metrics, VoiceStatus::Unreachable);
+                            clear_streams(&ch, &mut speaker_seen, &mut published_streams);
+                            return;
+                        }
+                        let retry_gap = match fast_ping_attempts {
+                            0 => Duration::from_millis(250),
+                            1 => Duration::from_millis(500),
+                            _ => Duration::from_secs(1),
+                        };
+                        if now.duration_since(last_ping_sent) >= retry_gap {
+                            fast_ping_attempts = fast_ping_attempts.saturating_add(1);
+                            last_ping_sent = now;
+                            let _ = send_ping(
+                                &socket,
+                                &codec,
+                                &mut next_send_seq,
+                                elapsed_ms(start_epoch),
+                                &mut send_buf,
+                                &mut metrics,
+                            ).await;
+                            publish_metrics(&ch, metrics);
+                        }
+                    }
+                    VoiceStatus::Active => {
+                        if now.duration_since(last_downlink) >= config.liveness_timeout {
+                            if begin_migration(
+                                &config,
+                                &mut socket,
+                                &codec,
+                                &mut next_send_seq,
+                                start_epoch,
+                                &mut send_buf,
+                                &mut metrics,
+                                &ch,
+                                &mut phase_started,
+                                &mut fast_ping_attempts,
+                                &mut last_ping_sent,
+                            ).await.is_err() {
+                                set_status(&ch, &mut metrics, VoiceStatus::Unreachable);
+                                clear_streams(&ch, &mut speaker_seen, &mut published_streams);
+                                return;
+                            }
+                        } else if now.duration_since(last_ping_sent) >= config.ping_interval {
+                            last_ping_sent = now;
+                            let _ = send_ping(
+                                &socket,
+                                &codec,
+                                &mut next_send_seq,
+                                elapsed_ms(start_epoch),
+                                &mut send_buf,
+                                &mut metrics,
+                            ).await;
+                            publish_metrics(&ch, metrics);
+                        }
+                    }
+                    VoiceStatus::Revoked(_) | VoiceStatus::Unreachable | VoiceStatus::Closed => {
                         return;
                     }
-                    result = send_heartbeat(
-                        &socket,
-                        &codec,
-                        &mut transport_sequence,
-                        &mut last_outbound,
-                    ) => result,
-                };
-                if result.is_err() {
-                    finish(&inner, VoiceStatus::Disconnected);
-                    return;
                 }
-                heartbeat.as_mut().reset(last_outbound + HEARTBEAT_INTERVAL);
             }
         }
     }
 }
 
-/// Executes one queued media command and reports whether the worker can live.
-async fn handle_command(
-    inner: &SessionInner,
-    socket: &UdpSocket,
-    codec: &PacketCodec,
-    state: &mut SendState<'_>,
-    command: SessionCommand,
-) -> bool {
-    match command {
-        SessionCommand::Send {
-            stream_type,
-            payload,
-            response,
-        } => {
-            let result = tokio::select! {
-                biased;
-                changed = state.stop_rx.changed() => {
-                    finish(inner, status_after_stop(changed, state.stop_rx));
-                    return false;
-                }
-                result = send_media(
-                    socket,
-                    codec,
-                    state.transport_sequence,
-                    state.channel_sequences,
-                    state.last_outbound,
-                    stream_type,
-                    &payload,
-                ) => result,
-            };
-            let terminal = matches!(
-                result,
-                Err(VoiceError::Transport(_)) | Err(VoiceError::SequenceExhausted)
-            );
-            let _ = response.send(result);
-            if terminal {
-                finish(inner, VoiceStatus::Disconnected);
-                return false;
-            }
-        }
-    }
-    true
-}
-
-/// Validates, sequences, encodes, and writes one client media packet.
-async fn send_media(
-    socket: &UdpSocket,
-    codec: &PacketCodec,
-    transport_sequence: &mut u64,
-    channel_sequences: &mut HashMap<u8, u16>,
-    last_outbound: &mut Instant,
-    stream_type: StreamTypeId,
-    payload: &[u8],
-) -> Result<(), VoiceError> {
-    codec.validate_media(stream_type, payload.len())?;
-    let channel_sequence = *channel_sequences.entry(stream_type.get()).or_insert(0);
-    let sequence = reserve_transport_sequence(transport_sequence)?;
-    let packet = codec.encode_media(sequence, channel_sequence, stream_type, payload)?;
-    socket.send(&packet).await.map_err(VoiceError::Transport)?;
-    channel_sequences.insert(stream_type.get(), channel_sequence.wrapping_add(1));
-    *last_outbound = Instant::now();
-    Ok(())
-}
-
-/// Writes one empty heartbeat and advances the client transport sequence.
-async fn send_heartbeat(
-    socket: &UdpSocket,
-    codec: &PacketCodec,
-    transport_sequence: &mut u64,
-    last_outbound: &mut Instant,
-) -> Result<(), VoiceError> {
-    let sequence = reserve_transport_sequence(transport_sequence)?;
-    let packet = codec.encode_heartbeat(sequence)?;
-    socket.send(&packet).await.map_err(VoiceError::Transport)?;
-    *last_outbound = Instant::now();
-    Ok(())
-}
-
-/// Reserves one non-wrapping transport sequence number.
-fn reserve_transport_sequence(sequence: &mut u64) -> Result<u64, VoiceError> {
-    if *sequence == u64::MAX {
-        return Err(VoiceError::SequenceExhausted);
-    }
-    let current = *sequence;
-    *sequence += 1;
-    Ok(current)
-}
-
-/// Converts a stop-channel wakeup into the terminal status that owns cleanup.
-fn status_after_stop(
-    changed: Result<(), watch::error::RecvError>,
-    stop_rx: &watch::Receiver<Option<Termination>>,
-) -> VoiceStatus {
-    if changed.is_err() {
-        return VoiceStatus::Disconnected;
-    }
-    match *stop_rx.borrow() {
-        Some(Termination::Close | Termination::Disconnect) | None => VoiceStatus::Disconnected,
-        Some(Termination::Revoke(reason)) => VoiceStatus::Revoked(reason),
-    }
-}
-
-/// Writes one `PATH_RESPONSE` echoing the server's path-validation token and
-/// advances the client transport sequence.
-async fn send_path_response(
-    socket: &UdpSocket,
-    codec: &PacketCodec,
-    transport_sequence: &mut u64,
-    last_outbound: &mut Instant,
-    token: &[u8; PATH_TOKEN_SIZE],
-) -> Result<(), VoiceError> {
-    let sequence = reserve_transport_sequence(transport_sequence)?;
-    let packet = codec.encode_path_response(sequence, token)?;
-    socket.send(&packet).await.map_err(VoiceError::Transport)?;
-    *last_outbound = Instant::now();
-    Ok(())
-}
-
-/// Outcome of validating and projecting one inbound UDP datagram.
-enum InboundAction {
-    /// Keep running the worker loop.
-    Continue,
-    /// Stop the worker loop (e.g. after server revocation).
-    Stop,
-    /// Reply immediately with a c2s `PATH_RESPONSE` echoing this token.
-    SendPathResponse([u8; PATH_TOKEN_SIZE]),
-}
-
-/// Authenticates, replay-checks, and projects one received datagram.
-///
-/// Returns [`InboundAction::Stop`] after a revocation because the worker must
-/// not continue to service sends or heartbeats once the server has withdrawn
-/// voice authority.
-fn handle_inbound(
-    inner: &SessionInner,
-    codec: &PacketCodec,
-    replay: &mut ReplayWindow,
-    datagram: &[u8],
-) -> InboundAction {
-    let packet = match codec.decode_server(datagram) {
-        Ok(packet) => packet,
-        Err(_) => return InboundAction::Continue,
+pub(crate) async fn bind_connected_udp(remote: SocketAddr) -> Result<UdpSocket, std::io::Error> {
+    let bind_addr = match remote.ip() {
+        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
     };
-    if !replay.accept(packet.transport_seq) {
-        return InboundAction::Continue;
+    let socket = UdpSocket::bind(bind_addr).await?;
+    socket.connect(remote).await?;
+    Ok(socket)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn begin_migration(
+    config: &VoiceSessionConfig,
+    socket: &mut UdpSocket,
+    codec: &PacketCodec,
+    next_send_seq: &mut u64,
+    start_epoch: Instant,
+    send_buf: &mut [u8; UDP_MAX_PACKET_SIZE],
+    metrics: &mut VoiceTransportMetrics,
+    ch: &WorkerChannels,
+    phase_started: &mut Instant,
+    fast_ping_attempts: &mut u8,
+    last_ping_sent: &mut Instant,
+) -> Result<(), std::io::Error> {
+    let fresh = bind_connected_udp(config.remote_addr).await?;
+    *socket = fresh;
+    *phase_started = Instant::now();
+    *fast_ping_attempts = 0;
+    *last_ping_sent = *phase_started;
+    set_status(ch, metrics, VoiceStatus::Migrating);
+    let _ = send_ping(
+        socket,
+        codec,
+        next_send_seq,
+        elapsed_ms(start_epoch),
+        send_buf,
+        metrics,
+    )
+    .await;
+    publish_metrics(ch, *metrics);
+    Ok(())
+}
+
+async fn send_ping(
+    socket: &UdpSocket,
+    codec: &PacketCodec,
+    next_send_seq: &mut u64,
+    ts_ms: u64,
+    buf: &mut [u8; UDP_MAX_PACKET_SIZE],
+    metrics: &mut VoiceTransportMetrics,
+) -> Result<(), std::io::Error> {
+    if let Ok(len) = codec.encode_ping_into(*next_send_seq, ts_ms, buf) {
+        *next_send_seq = next_send_seq.saturating_add(1);
+        socket.send(&buf[..len]).await?;
+        metrics.packets_sent = metrics.packets_sent.saturating_add(1);
     }
-    match packet.control {
-        Some(PacketControl::Heartbeat) => InboundAction::Continue,
-        Some(PacketControl::PathChallenge(token)) => InboundAction::SendPathResponse(token),
-        Some(PacketControl::PathResponse(_)) => InboundAction::Continue,
-        Some(PacketControl::Revocation(reason)) => {
-            finish(inner, VoiceStatus::Revoked(reason));
-            InboundAction::Stop
+    Ok(())
+}
+
+fn set_status(ch: &WorkerChannels, metrics: &mut VoiceTransportMetrics, status: VoiceStatus) {
+    metrics.status = status;
+    let _ = ch.status_tx.send_if_modified(|current| {
+        if *current == status {
+            false
+        } else {
+            *current = status;
+            true
         }
-        None => {
-            let Some(speaker_id) = packet.speaker_id else {
-                return InboundAction::Continue;
-            };
-            let media_tx = inner
-                .media_tx
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .as_ref()
-                .cloned();
-            if let Some(media_tx) = media_tx {
-                let _ = media_tx.send(InboundMedia {
-                    speaker_id,
-                    stream_type: packet.stream_type,
-                    channel_seq: packet.channel_seq,
-                    transport_seq: packet.transport_seq,
-                    payload: packet.payload,
-                });
-            }
-            InboundAction::Continue
-        }
+    });
+    publish_metrics(ch, *metrics);
+}
+
+fn publish_metrics(ch: &WorkerChannels, metrics: VoiceTransportMetrics) {
+    ch.metrics_tx.send_replace(metrics);
+}
+
+fn record_speaker(
+    stream_type: StreamTypeId,
+    speaker_id: Snowflake,
+    now: Instant,
+    speaker_seen: &mut BTreeMap<(StreamTypeId, Snowflake), Instant>,
+    published: &mut ActiveVoiceStreams,
+    ch: &WorkerChannels,
+) {
+    let is_new = speaker_seen.insert((stream_type, speaker_id), now).is_none();
+    if is_new {
+        publish_streams(ch, speaker_seen, published);
     }
 }
 
-/// Publishes a status even when there are currently no watch subscribers.
-pub(crate) fn publish_status(inner: &SessionInner, status: VoiceStatus) {
-    if *inner.status_tx.borrow() != status {
-        inner.status_tx.send_replace(status);
+fn publish_streams(
+    ch: &WorkerChannels,
+    speaker_seen: &BTreeMap<(StreamTypeId, Snowflake), Instant>,
+    published: &mut ActiveVoiceStreams,
+) {
+    let mut next = ActiveVoiceStreams::default();
+    for &(stream_type, speaker_id) in speaker_seen.keys() {
+        next.by_stream
+            .entry(stream_type)
+            .or_insert_with(BTreeSet::new)
+            .insert(speaker_id);
+    }
+    if *published != next {
+        *published = next.clone();
+        ch.active_streams_tx.send_replace(next);
     }
 }
 
-/// Marks a worker terminal and removes its cached session key.
-fn finish(inner: &SessionInner, status: VoiceStatus) {
-    remove_cached_key(inner);
-    close_media(inner);
-    publish_status(inner, status);
-}
-
-/// Drops the worker's last media sender so receivers observe terminal close.
-fn close_media(inner: &SessionInner) {
-    let mut media_tx = inner
-        .media_tx
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    media_tx.take();
-}
-
-/// Removes the key for a session after any terminal lifecycle transition.
-fn remove_cached_key(inner: &SessionInner) {
-    if let Some(cache) = &inner.key_cache {
-        let _ = cache.remove(inner.session_id);
+fn clear_streams(
+    ch: &WorkerChannels,
+    speaker_seen: &mut BTreeMap<(StreamTypeId, Snowflake), Instant>,
+    published: &mut ActiveVoiceStreams,
+) {
+    if !speaker_seen.is_empty() || !published.is_empty() {
+        speaker_seen.clear();
+        *published = ActiveVoiceStreams::default();
+        ch.active_streams_tx
+            .send_replace(ActiveVoiceStreams::default());
     }
+}
+
+fn elapsed_ms(epoch: Instant) -> u64 {
+    epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn is_transient_udp_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+    )
 }

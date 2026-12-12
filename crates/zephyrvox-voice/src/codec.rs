@@ -1,308 +1,522 @@
-use std::fmt;
-
-use crate::decode::RevocationReason;
-use crate::{PacketError, SessionKeyCache, VoiceError, crypto};
-use zephyrvox_types::{Snowflake, StreamTypeId, VoiceSessionId};
+use bytes::Bytes;
+use zephyrvox_types::{
+    InboundMedia, OutboundMedia, Snowflake, StreamTypeId, VoiceRevocationReason, VoiceSessionId,
+};
 use zephyrvox_wire::{
-    CHANNEL_HEADER_SIZE, HEARTBEAT_STREAM_TYPE, MAGIC, MAX_PACKET_SIZE, OUTER_HEADER_SIZE,
-    PATH_CHALLENGE_FLAG, PATH_RESPONSE_FLAG, PATH_TOKEN_SIZE, PROTOCOL_VERSION,
-    is_business_stream_type,
+    UDP_AEAD_TAG_SIZE, UDP_C2S_MEDIA_HEADER_SIZE, UDP_CONTROL_HEADER_SIZE, UDP_MAGIC,
+    UDP_MAX_PACKET_SIZE, UDP_OUTER_HEADER_SIZE, UDP_PATH_TOKEN_SIZE, UDP_PING_PAYLOAD_SIZE,
+    UDP_PROTOCOL_VERSION, UDP_S2C_MEDIA_HEADER_SIZE, UdpControlOp,
 };
 
-/// Stateless wire codec bound to one negotiated voice session.
+use crate::{
+    PacketError, SessionKey,
+    crypto::{DirectionKeys, open_in_place, seal_in_place},
+};
+
+/// Decoded server-to-client ZVX1 datagram.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedS2C {
+    /// `0x02 PONG` echoing the client's 8-byte timestamp in ms.
+    Pong {
+        /// Transport sequence number.
+        transport_seq: u64,
+        /// Echoed client monotonic timestamp in milliseconds.
+        client_ts_ms: u64,
+    },
+    /// `0x03 PATH_CHALLENGE` containing a 16-byte validation token.
+    PathChallenge {
+        /// Transport sequence number.
+        transport_seq: u64,
+        /// 16-byte opaque token to echo in `PATH_RESPONSE`.
+        token: [u8; UDP_PATH_TOKEN_SIZE],
+    },
+    /// `0x05 REVOCATION` notifying immediate server-side session teardown.
+    Revocation {
+        /// Transport sequence number.
+        transport_seq: u64,
+        /// One-byte server revocation reason.
+        reason: VoiceRevocationReason,
+    },
+    /// `0x07 PATH_CONFIRMED` acknowledging two-way UDP reachability.
+    PathConfirmed {
+        /// Transport sequence number.
+        transport_seq: u64,
+    },
+    /// Relayed media frame from another participant.
+    Media(InboundMedia),
+}
+
+/// Decoded client-to-server ZVX1 datagram (available in tests and `test-helpers`).
+#[cfg(any(test, feature = "test-helpers"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodedC2S {
+    /// `0x01 PING` with 8-byte client timestamp.
+    Ping {
+        /// Transport sequence number.
+        transport_seq: u64,
+        /// Client monotonic timestamp in milliseconds.
+        client_ts_ms: u64,
+    },
+    /// `0x04 PATH_RESPONSE` with 16-byte echoed token.
+    PathResponse {
+        /// Transport sequence number.
+        transport_seq: u64,
+        /// Echoed 16-byte token.
+        token: [u8; UDP_PATH_TOKEN_SIZE],
+    },
+    /// `0x06 BYE` graceful leave control frame.
+    Bye {
+        /// Transport sequence number.
+        transport_seq: u64,
+    },
+    /// Client-to-server media frame.
+    Media {
+        /// Transport sequence number.
+        transport_seq: u64,
+        /// Media frame contents.
+        media: OutboundMedia,
+    },
+}
+
+/// Zero-allocation ZVX1 Protocol v1 packet codec bound to one voice session.
 pub struct PacketCodec {
-    pub(crate) session_id: VoiceSessionId,
-    pub(crate) encrypted: bool,
-    pub(crate) max_payload: usize,
-    pub(crate) keys: Option<crypto::DirectionKeys>,
-    pub(crate) allowed_stream_types: [bool; 256],
+    session_id: VoiceSessionId,
+    keys: Option<DirectionKeys>,
+    max_payload: usize,
 }
 
 impl PacketCodec {
-    /// Builds a codec from validated session negotiation and an optional key
-    /// cache for reused encrypted sessions.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`VoiceError::KeyUnavailable`] when an encrypted configuration
-    /// has neither an inline key nor a matching cached key.
-    pub fn from_config(
-        config: &crate::VoiceSessionConfig,
-        cache: Option<&SessionKeyCache>,
-    ) -> Result<Self, VoiceError> {
-        config.cache_inline_key(cache);
-        let key = config.resolve_key(cache)?;
-        let mut allowed = [true; 256];
-        allowed[HEARTBEAT_STREAM_TYPE as usize] = false;
-        if let Some(stream_types) = config.allowed_stream_types() {
-            allowed.fill(false);
-            for stream_type in stream_types {
-                allowed[stream_type.get() as usize] = true;
-            }
+    /// Creates a plaintext or AES-256-GCM codec for `session_id`.
+    pub fn new(session_id: VoiceSessionId, key: Option<&SessionKey>) -> Self {
+        let encrypted = key.is_some();
+        let keys = key.map(|master| DirectionKeys::derive(session_id, master));
+        Self {
+            session_id,
+            keys,
+            max_payload: Self::protocol_max_payload(encrypted),
         }
-        Ok(Self {
-            session_id: config.session_id(),
-            encrypted: config.encrypted(),
-            max_payload: config.max_payload(),
-            keys: key
-                .as_ref()
-                .map(|key| crypto::derive_direction_keys(config.session_id(), key)),
-            allowed_stream_types: allowed,
-        })
     }
 
-    /// Returns the session identifier bound into the packet AAD.
+    /// Creates a codec with a tighter server-negotiated `max_payload`.
+    pub fn with_max_payload(mut self, max_payload: usize) -> Self {
+        let ceiling = Self::protocol_max_payload(self.is_encrypted());
+        self.max_payload = max_payload.min(ceiling);
+        self
+    }
+
+    /// Computes the maximum media payload size that fits inside [`UDP_MAX_PACKET_SIZE`].
+    pub const fn protocol_max_payload(encrypted: bool) -> usize {
+        let tag = if encrypted { UDP_AEAD_TAG_SIZE } else { 0 };
+        UDP_MAX_PACKET_SIZE - UDP_OUTER_HEADER_SIZE - UDP_S2C_MEDIA_HEADER_SIZE - tag
+    }
+
+    /// Returns the bound voice session ID.
     pub const fn session_id(&self) -> VoiceSessionId {
         self.session_id
     }
 
-    /// Reports whether this codec authenticates packets with AES-GCM.
-    pub const fn encrypted(&self) -> bool {
-        self.encrypted
+    /// Reports whether AES-256-GCM encryption is active.
+    pub const fn is_encrypted(&self) -> bool {
+        self.keys.is_some()
     }
 
-    /// Returns the negotiated maximum encoded media payload length.
+    /// Returns the active maximum media payload size in bytes.
     pub const fn max_payload(&self) -> usize {
         self.max_payload
     }
 
-    /// Encodes one client-to-server media datagram.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PacketError::HeartbeatStream`],
-    /// [`PacketError::UnknownStreamType`], [`PacketError::PayloadTooLarge`],
-    /// or [`PacketError::SequenceZero`] when the packet arguments violate the
-    /// negotiated contract.
-    pub fn encode_media(
+    /// Encodes a c2s `0x01 PING` control packet into `out` and returns the written length.
+    pub fn encode_ping_into(
         &self,
-        transport_seq: u64,
-        channel_seq: u16,
-        stream_type: StreamTypeId,
+        seq: u64,
+        client_ts_ms: u64,
+        out: &mut [u8; UDP_MAX_PACKET_SIZE],
+    ) -> Result<usize, PacketError> {
+        self.encode_c2s_control_into(
+            seq,
+            UdpControlOp::Ping,
+            &client_ts_ms.to_be_bytes(),
+            out,
+        )
+    }
+
+    /// Encodes a c2s `0x04 PATH_RESPONSE` control packet into `out`.
+    pub fn encode_path_response_into(
+        &self,
+        seq: u64,
+        token: &[u8; UDP_PATH_TOKEN_SIZE],
+        out: &mut [u8; UDP_MAX_PACKET_SIZE],
+    ) -> Result<usize, PacketError> {
+        self.encode_c2s_control_into(seq, UdpControlOp::PathResponse, token, out)
+    }
+
+    /// Encodes a c2s `0x06 BYE` control packet into `out`.
+    pub fn encode_bye_into(
+        &self,
+        seq: u64,
+        out: &mut [u8; UDP_MAX_PACKET_SIZE],
+    ) -> Result<usize, PacketError> {
+        self.encode_c2s_control_into(seq, UdpControlOp::Bye, &[], out)
+    }
+
+    /// Encodes a compact 4-byte-header c2s media packet into `out` with zero heap allocations.
+    pub fn encode_media_into(
+        &self,
+        seq: u64,
+        media: &OutboundMedia,
+        out: &mut [u8; UDP_MAX_PACKET_SIZE],
+    ) -> Result<usize, PacketError> {
+        if seq == 0 {
+            return Err(PacketError::SequenceZero);
+        }
+        if media.stream_type.is_control() {
+            return Err(PacketError::ReservedStreamType);
+        }
+        if media.payload.is_empty() || media.payload.len() > self.max_payload {
+            return Err(PacketError::InvalidPayloadLength {
+                max: self.max_payload,
+                actual: media.payload.len(),
+            });
+        }
+        let body_len = UDP_C2S_MEDIA_HEADER_SIZE + media.payload.len();
+        let tag_len = if self.is_encrypted() {
+            UDP_AEAD_TAG_SIZE
+        } else {
+            0
+        };
+        let total = UDP_OUTER_HEADER_SIZE + body_len + tag_len;
+        if total > UDP_MAX_PACKET_SIZE {
+            return Err(PacketError::PacketTooLarge {
+                max: UDP_MAX_PACKET_SIZE,
+                actual: total,
+            });
+        }
+
+        write_outer_header(&mut out[..UDP_OUTER_HEADER_SIZE], self.session_id, seq);
+        let body = &mut out[UDP_OUTER_HEADER_SIZE..UDP_OUTER_HEADER_SIZE + body_len];
+        body[0] = media.stream_type.get();
+        body[1..3].copy_from_slice(&media.media_seq.to_be_bytes());
+        body[3] = 0; // media_flags
+        body[UDP_C2S_MEDIA_HEADER_SIZE..].copy_from_slice(&media.payload);
+
+        if let Some(keys) = &self.keys {
+            seal_in_place(
+                &keys.c2s,
+                seq,
+                UDP_OUTER_HEADER_SIZE,
+                body_len,
+                &mut out[..total],
+            )?;
+        }
+        Ok(total)
+    }
+
+    /// Decodes and authenticates one inbound s2c datagram in-place inside `buf`.
+    ///
+    /// Note: The caller should apply anti-replay checks using the returned
+    /// sequence number (or pre-check the outer sequence via [`Self::peek_s2c_seq`]
+    /// before decrypting if desired; decrypting first ensures invalid packets
+    /// cannot advance replay state).
+    pub fn decode_s2c_in_place(&self, buf: &mut [u8]) -> Result<DecodedS2C, PacketError> {
+        let (session_id, seq) = parse_outer_header(buf)?;
+        if session_id != self.session_id {
+            return Err(PacketError::SessionMismatch);
+        }
+        let body_len = if let Some(keys) = &self.keys {
+            open_in_place(&keys.s2c, seq, UDP_OUTER_HEADER_SIZE, buf)?
+        } else {
+            buf.len() - UDP_OUTER_HEADER_SIZE
+        };
+        let body = &buf[UDP_OUTER_HEADER_SIZE..UDP_OUTER_HEADER_SIZE + body_len];
+        if body.len() < UDP_CONTROL_HEADER_SIZE {
+            return Err(PacketError::PacketTooShort { actual: buf.len() });
+        }
+
+        if body[0] == StreamTypeId::CONTROL.get() {
+            let op = UdpControlOp::from_u8(body[1]).ok_or(PacketError::InvalidControlFrame)?;
+            let payload = &body[UDP_CONTROL_HEADER_SIZE..];
+            return match op {
+                UdpControlOp::Pong => {
+                    if payload.len() != UDP_PING_PAYLOAD_SIZE {
+                        return Err(PacketError::InvalidControlFrame);
+                    }
+                    let ts = u64::from_be_bytes(payload.try_into().expect("8 bytes"));
+                    Ok(DecodedS2C::Pong {
+                        transport_seq: seq,
+                        client_ts_ms: ts,
+                    })
+                }
+                UdpControlOp::PathChallenge => {
+                    if payload.len() != UDP_PATH_TOKEN_SIZE {
+                        return Err(PacketError::InvalidControlFrame);
+                    }
+                    let token: [u8; UDP_PATH_TOKEN_SIZE] = payload.try_into().expect("16 bytes");
+                    Ok(DecodedS2C::PathChallenge {
+                        transport_seq: seq,
+                        token,
+                    })
+                }
+                UdpControlOp::Revocation => {
+                    if payload.len() != 1 {
+                        return Err(PacketError::InvalidControlFrame);
+                    }
+                    Ok(DecodedS2C::Revocation {
+                        transport_seq: seq,
+                        reason: VoiceRevocationReason::from_byte(payload[0]),
+                    })
+                }
+                UdpControlOp::PathConfirmed => {
+                    if !payload.is_empty() {
+                        return Err(PacketError::InvalidControlFrame);
+                    }
+                    Ok(DecodedS2C::PathConfirmed { transport_seq: seq })
+                }
+                UdpControlOp::Ping | UdpControlOp::PathResponse | UdpControlOp::Bye => {
+                    Err(PacketError::InvalidControlFrame)
+                }
+            };
+        }
+
+        if body.len() < UDP_S2C_MEDIA_HEADER_SIZE {
+            return Err(PacketError::PacketTooShort { actual: buf.len() });
+        }
+        let stream_type = StreamTypeId::new(body[0]);
+        let media_seq = u16::from_be_bytes([body[1], body[2]]);
+        let flags = body[3];
+        if flags != 0 {
+            return Err(PacketError::InvalidMediaFrame);
+        }
+        let raw_speaker = u64::from_be_bytes(body[4..12].try_into().expect("8 bytes"));
+        let speaker_id = Snowflake::new(raw_speaker).map_err(|_| PacketError::InvalidMediaFrame)?;
+        let payload = &body[UDP_S2C_MEDIA_HEADER_SIZE..];
+        if payload.is_empty() || payload.len() > self.max_payload {
+            return Err(PacketError::InvalidPayloadLength {
+                max: self.max_payload,
+                actual: payload.len(),
+            });
+        }
+        Ok(DecodedS2C::Media(InboundMedia {
+            stream_type,
+            media_seq,
+            speaker_id,
+            transport_seq: seq,
+            payload: Bytes::copy_from_slice(payload),
+        }))
+    }
+
+    fn encode_c2s_control_into(
+        &self,
+        seq: u64,
+        op: UdpControlOp,
+        payload: &[u8],
+        out: &mut [u8; UDP_MAX_PACKET_SIZE],
+    ) -> Result<usize, PacketError> {
+        if seq == 0 {
+            return Err(PacketError::SequenceZero);
+        }
+        let body_len = UDP_CONTROL_HEADER_SIZE + payload.len();
+        let tag_len = if self.is_encrypted() {
+            UDP_AEAD_TAG_SIZE
+        } else {
+            0
+        };
+        let total = UDP_OUTER_HEADER_SIZE + body_len + tag_len;
+        write_outer_header(&mut out[..UDP_OUTER_HEADER_SIZE], self.session_id, seq);
+        let body = &mut out[UDP_OUTER_HEADER_SIZE..UDP_OUTER_HEADER_SIZE + body_len];
+        body[0] = StreamTypeId::CONTROL.get();
+        body[1] = op.as_u8();
+        body[UDP_CONTROL_HEADER_SIZE..].copy_from_slice(payload);
+
+        if let Some(keys) = &self.keys {
+            seal_in_place(
+                &keys.c2s,
+                seq,
+                UDP_OUTER_HEADER_SIZE,
+                body_len,
+                &mut out[..total],
+            )?;
+        }
+        Ok(total)
+    }
+
+    /// Server-side helper: encodes an s2c control packet for tests and mock servers.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn encode_s2c_control(
+        &self,
+        seq: u64,
+        op: UdpControlOp,
         payload: &[u8],
     ) -> Result<Vec<u8>, PacketError> {
-        self.validate_media(stream_type, payload.len())?;
-        self.encode_body(transport_seq, stream_type, channel_seq, 0, 0, payload, true)
+        if seq == 0 {
+            return Err(PacketError::SequenceZero);
+        }
+        let body_len = UDP_CONTROL_HEADER_SIZE + payload.len();
+        let tag_len = if self.is_encrypted() {
+            UDP_AEAD_TAG_SIZE
+        } else {
+            0
+        };
+        let total = UDP_OUTER_HEADER_SIZE + body_len + tag_len;
+        let mut out = vec![0_u8; total];
+        write_outer_header(&mut out[..UDP_OUTER_HEADER_SIZE], self.session_id, seq);
+        let body = &mut out[UDP_OUTER_HEADER_SIZE..UDP_OUTER_HEADER_SIZE + body_len];
+        body[0] = StreamTypeId::CONTROL.get();
+        body[1] = op.as_u8();
+        body[UDP_CONTROL_HEADER_SIZE..].copy_from_slice(payload);
+        if let Some(keys) = &self.keys {
+            seal_in_place(&keys.s2c, seq, UDP_OUTER_HEADER_SIZE, body_len, &mut out)?;
+        }
+        Ok(out)
     }
 
-    /// Encodes one empty client-to-server heartbeat datagram.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PacketError::SequenceZero`] for the reserved sequence zero or
-    /// [`PacketError::AuthenticationFailed`] when encrypted key material is
-    /// unavailable.
-    pub fn encode_heartbeat(&self, transport_seq: u64) -> Result<Vec<u8>, PacketError> {
-        self.encode_body(
-            transport_seq,
-            StreamTypeId::new(HEARTBEAT_STREAM_TYPE),
-            0,
-            0,
-            0,
-            &[],
-            true,
-        )
-    }
-
-    /// Encodes one client-to-server `PATH_RESPONSE` datagram echoing the
-    /// server's 16-byte path validation token.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PacketError::SequenceZero`] for the reserved sequence zero or
-    /// [`PacketError::AuthenticationFailed`] when encrypted key material is
-    /// unavailable.
-    pub fn encode_path_response(
+    /// Server-side helper: encodes an s2c relayed media packet for tests and mock servers.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn encode_s2c_media(
         &self,
-        transport_seq: u64,
-        token: &[u8; PATH_TOKEN_SIZE],
-    ) -> Result<Vec<u8>, PacketError> {
-        self.encode_body(
-            transport_seq,
-            StreamTypeId::new(HEARTBEAT_STREAM_TYPE),
-            0,
-            PATH_RESPONSE_FLAG,
-            0,
-            token,
-            true,
-        )
-    }
-
-    /// Encodes one server-to-client `PATH_CHALLENGE` datagram carrying a
-    /// 16-byte path validation token for relay and test harnesses.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PacketError::SequenceZero`] for the reserved sequence zero or
-    /// [`PacketError::AuthenticationFailed`] when encrypted key material is
-    /// unavailable.
-    pub fn encode_path_challenge(
-        &self,
-        transport_seq: u64,
-        token: &[u8; PATH_TOKEN_SIZE],
-    ) -> Result<Vec<u8>, PacketError> {
-        self.encode_body(
-            transport_seq,
-            StreamTypeId::new(HEARTBEAT_STREAM_TYPE),
-            0,
-            PATH_CHALLENGE_FLAG,
-            0,
-            token,
-            false,
-        )
-    }
-
-    /// Encodes a server-to-client media datagram for relay and interoperability
-    /// helpers.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same packet validation errors as [`Self::encode_media`].
-    pub fn encode_server_media(
-        &self,
-        transport_seq: u64,
-        channel_seq: u16,
+        seq: u64,
         stream_type: StreamTypeId,
+        media_seq: u16,
         speaker_id: Snowflake,
         payload: &[u8],
     ) -> Result<Vec<u8>, PacketError> {
-        self.validate_media(stream_type, payload.len())?;
-        self.encode_body(
-            transport_seq,
-            stream_type,
-            channel_seq,
-            0,
-            speaker_id.get(),
-            payload,
-            false,
-        )
-    }
-
-    /// Encodes a one-byte server-to-client revocation notification.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`PacketError::SequenceZero`] for the reserved sequence zero or
-    /// [`PacketError::AuthenticationFailed`] when encrypted key material is
-    /// unavailable.
-    pub fn encode_revocation(
-        &self,
-        transport_seq: u64,
-        reason: RevocationReason,
-    ) -> Result<Vec<u8>, PacketError> {
-        self.encode_body(
-            transport_seq,
-            StreamTypeId::new(HEARTBEAT_STREAM_TYPE),
-            0,
-            0,
-            0,
-            &[reason.as_wire()],
-            false,
-        )
-    }
-
-    /// Validates a media stream and payload against the negotiated contract.
-    pub(crate) fn validate_media(
-        &self,
-        stream_type: StreamTypeId,
-        payload_length: usize,
-    ) -> Result<(), PacketError> {
-        Self::validate_media_values(
-            &self.allowed_stream_types,
-            self.max_payload,
-            stream_type,
-            payload_length,
-        )
-    }
-
-    /// Validates media using the immutable negotiation values retained by a
-    /// session handle before a command is admitted to its bounded queue.
-    pub(crate) fn validate_media_values(
-        allowed_stream_types: &[bool; 256],
-        max_payload: usize,
-        stream_type: StreamTypeId,
-        payload_length: usize,
-    ) -> Result<(), PacketError> {
-        if stream_type.is_heartbeat() {
-            return Err(PacketError::HeartbeatStream);
-        }
-        if !is_business_stream_type(stream_type.get())
-            || !allowed_stream_types[stream_type.get() as usize]
-        {
-            return Err(PacketError::UnknownStreamType(stream_type.get()));
-        }
-        if payload_length == 0 {
-            return Err(PacketError::EmptyPayload);
-        }
-        if payload_length > max_payload {
-            return Err(PacketError::PayloadTooLarge {
-                actual: payload_length,
-                maximum: max_payload,
-            });
-        }
-        Ok(())
-    }
-
-    /// Builds one datagram body and applies direction-specific encryption.
-    #[allow(clippy::too_many_arguments)]
-    fn encode_body(
-        &self,
-        transport_seq: u64,
-        stream_type: StreamTypeId,
-        channel_seq: u16,
-        flags: u8,
-        speaker_id: u64,
-        payload: &[u8],
-        client_to_server: bool,
-    ) -> Result<Vec<u8>, PacketError> {
-        if transport_seq == 0 {
+        if seq == 0 {
             return Err(PacketError::SequenceZero);
         }
-        let mut header = vec![0_u8; OUTER_HEADER_SIZE];
-        header[..4].copy_from_slice(&MAGIC);
-        header[4] = PROTOCOL_VERSION;
-        header[6..22].copy_from_slice(self.session_id.as_bytes());
-        header[22..30].copy_from_slice(&transport_seq.to_be_bytes());
-        let mut body = vec![0_u8; CHANNEL_HEADER_SIZE + payload.len()];
-        body[0] = stream_type.get();
-        body[1..3].copy_from_slice(&channel_seq.to_be_bytes());
-        body[3] = flags;
-        body[4..12].copy_from_slice(&speaker_id.to_be_bytes());
-        body[CHANNEL_HEADER_SIZE..].copy_from_slice(payload);
-        let body = if self.encrypted {
-            let keys = self
-                .keys
-                .as_ref()
-                .ok_or(PacketError::AuthenticationFailed)?;
-            crypto::seal(
-                if client_to_server {
-                    &keys.c2s
-                } else {
-                    &keys.s2c
-                },
-                transport_seq,
-                &header,
-                &body,
-            )?
-        } else {
-            body
-        };
-        let total = OUTER_HEADER_SIZE + body.len();
-        if total > MAX_PACKET_SIZE {
-            return Err(PacketError::Oversized);
+        if stream_type.is_control() {
+            return Err(PacketError::ReservedStreamType);
         }
-        header.extend_from_slice(&body);
-        Ok(header)
+        let body_len = UDP_S2C_MEDIA_HEADER_SIZE + payload.len();
+        let tag_len = if self.is_encrypted() {
+            UDP_AEAD_TAG_SIZE
+        } else {
+            0
+        };
+        let total = UDP_OUTER_HEADER_SIZE + body_len + tag_len;
+        if total > UDP_MAX_PACKET_SIZE {
+            return Err(PacketError::PacketTooLarge {
+                max: UDP_MAX_PACKET_SIZE,
+                actual: total,
+            });
+        }
+        let mut out = vec![0_u8; total];
+        write_outer_header(&mut out[..UDP_OUTER_HEADER_SIZE], self.session_id, seq);
+        let body = &mut out[UDP_OUTER_HEADER_SIZE..UDP_OUTER_HEADER_SIZE + body_len];
+        body[0] = stream_type.get();
+        body[1..3].copy_from_slice(&media_seq.to_be_bytes());
+        body[3] = 0;
+        body[4..12].copy_from_slice(&speaker_id.get().to_be_bytes());
+        body[UDP_S2C_MEDIA_HEADER_SIZE..].copy_from_slice(payload);
+        if let Some(keys) = &self.keys {
+            seal_in_place(&keys.s2c, seq, UDP_OUTER_HEADER_SIZE, body_len, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Server-side helper: decodes one c2s datagram for tests and mock servers.
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn decode_c2s(&self, packet: &[u8]) -> Result<DecodedC2S, PacketError> {
+        let mut buf = packet.to_vec();
+        let (session_id, seq) = parse_outer_header(&buf)?;
+        if session_id != self.session_id {
+            return Err(PacketError::SessionMismatch);
+        }
+        let body_len = if let Some(keys) = &self.keys {
+            open_in_place(&keys.c2s, seq, UDP_OUTER_HEADER_SIZE, &mut buf)?
+        } else {
+            buf.len() - UDP_OUTER_HEADER_SIZE
+        };
+        let body = &buf[UDP_OUTER_HEADER_SIZE..UDP_OUTER_HEADER_SIZE + body_len];
+        if body.len() < UDP_CONTROL_HEADER_SIZE {
+            return Err(PacketError::PacketTooShort { actual: buf.len() });
+        }
+        if body[0] == StreamTypeId::CONTROL.get() {
+            let op = UdpControlOp::from_u8(body[1]).ok_or(PacketError::InvalidControlFrame)?;
+            let payload = &body[UDP_CONTROL_HEADER_SIZE..];
+            return match op {
+                UdpControlOp::Ping => {
+                    if payload.len() != UDP_PING_PAYLOAD_SIZE {
+                        return Err(PacketError::InvalidControlFrame);
+                    }
+                    let ts = u64::from_be_bytes(payload.try_into().expect("8 bytes"));
+                    Ok(DecodedC2S::Ping {
+                        transport_seq: seq,
+                        client_ts_ms: ts,
+                    })
+                }
+                UdpControlOp::PathResponse => {
+                    if payload.len() != UDP_PATH_TOKEN_SIZE {
+                        return Err(PacketError::InvalidControlFrame);
+                    }
+                    let token: [u8; UDP_PATH_TOKEN_SIZE] = payload.try_into().expect("16 bytes");
+                    Ok(DecodedC2S::PathResponse {
+                        transport_seq: seq,
+                        token,
+                    })
+                }
+                UdpControlOp::Bye => {
+                    if !payload.is_empty() {
+                        return Err(PacketError::InvalidControlFrame);
+                    }
+                    Ok(DecodedC2S::Bye { transport_seq: seq })
+                }
+                _ => Err(PacketError::InvalidControlFrame),
+            };
+        }
+        if body.len() < UDP_C2S_MEDIA_HEADER_SIZE {
+            return Err(PacketError::PacketTooShort { actual: buf.len() });
+        }
+        if body[3] != 0 {
+            return Err(PacketError::InvalidMediaFrame);
+        }
+        let payload = &body[UDP_C2S_MEDIA_HEADER_SIZE..];
+        if payload.is_empty() {
+            return Err(PacketError::InvalidPayloadLength {
+                max: self.max_payload,
+                actual: 0,
+            });
+        }
+        Ok(DecodedC2S::Media {
+            transport_seq: seq,
+            media: OutboundMedia {
+                stream_type: StreamTypeId::new(body[0]),
+                media_seq: u16::from_be_bytes([body[1], body[2]]),
+                payload: Bytes::copy_from_slice(payload),
+            },
+        })
     }
 }
 
-impl fmt::Debug for PacketCodec {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("PacketCodec")
-            .field("session_id", &self.session_id)
-            .field("encrypted", &self.encrypted)
-            .field("max_payload", &self.max_payload)
-            .finish_non_exhaustive()
+fn write_outer_header(dst: &mut [u8], session_id: VoiceSessionId, seq: u64) {
+    dst[0..4].copy_from_slice(&UDP_MAGIC);
+    dst[4] = UDP_PROTOCOL_VERSION;
+    dst[5] = 0; // reserved flags
+    dst[6..22].copy_from_slice(session_id.as_bytes());
+    dst[22..30].copy_from_slice(&seq.to_be_bytes());
+}
+
+fn parse_outer_header(packet: &[u8]) -> Result<(VoiceSessionId, u64), PacketError> {
+    if packet.len() < UDP_OUTER_HEADER_SIZE {
+        return Err(PacketError::PacketTooShort {
+            actual: packet.len(),
+        });
     }
+    if packet.len() > UDP_MAX_PACKET_SIZE {
+        return Err(PacketError::PacketTooLarge {
+            max: UDP_MAX_PACKET_SIZE,
+            actual: packet.len(),
+        });
+    }
+    if packet[0..4] != UDP_MAGIC {
+        return Err(PacketError::InvalidHeader);
+    }
+    if packet[4] != UDP_PROTOCOL_VERSION || packet[5] != 0 {
+        return Err(PacketError::InvalidHeader);
+    }
+    let raw_id: [u8; 16] = packet[6..22].try_into().expect("16 bytes");
+    let session_id = VoiceSessionId::from_bytes(raw_id).map_err(|_| PacketError::InvalidHeader)?;
+    let seq = u64::from_be_bytes(packet[22..30].try_into().expect("8 bytes"));
+    if seq == 0 {
+        return Err(PacketError::SequenceZero);
+    }
+    Ok((session_id, seq))
 }

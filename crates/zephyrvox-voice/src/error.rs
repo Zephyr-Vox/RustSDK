@@ -1,106 +1,69 @@
-use std::io;
-
 use thiserror::Error;
 
-use crate::RevocationReason;
-
-/// Errors raised by the UDP voice transport.
-#[derive(Debug, Error)]
-pub enum VoiceError {
-    /// The negotiated values are inconsistent with the v1 wire contract.
-    #[error("invalid voice configuration: {0}")]
-    Configuration(String),
-    /// The advertised endpoint could not be resolved or used.
-    #[error("voice endpoint failed: {0}")]
-    Endpoint(String),
-    /// The UDP socket could not be opened, connected, sent, or received.
-    #[error("voice UDP transport failed: {0}")]
-    Transport(#[source] io::Error),
-    /// A packet failed local encoding or decoding validation.
-    #[error(transparent)]
-    Packet(#[from] PacketError),
-    /// An encrypted session did not have a usable master key.
-    #[error("encrypted voice session key is unavailable")]
-    KeyUnavailable,
-    /// A configured or negotiated protocol version is unsupported.
-    #[error("voice protocol version mismatch: expected {expected}, got {actual}")]
-    ProtocolVersionMismatch {
-        /// The only protocol version implemented by this crate.
-        expected: u16,
-        /// The version supplied by the server or host.
-        actual: u16,
+/// Errors raised while encoding or decoding ZVX1 UDP packets.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PacketError {
+    /// Transport sequence number must be non-zero (`>= 1`).
+    #[error("UDP transport sequence must be non-zero")]
+    SequenceZero,
+    /// Packet buffer was too short for the required header/tag.
+    #[error("UDP datagram too short ({actual} bytes)")]
+    PacketTooShort {
+        /// Observed packet length.
+        actual: usize,
     },
-    /// The media queue has reached its bounded capacity.
-    #[error("voice media queue is full")]
-    QueueFull,
-    /// A media receiver fell behind the bounded broadcast history.
-    #[error("voice media receiver lagged by {missed} frames")]
-    MediaLagged {
-        /// Number of frames overwritten before the receiver resumed.
-        missed: u64,
+    /// Packet exceeded the ZVX1 1200-byte MTU cap.
+    #[error("UDP datagram exceeds maximum packet size ({actual} > {max})")]
+    PacketTooLarge {
+        /// Maximum allowed size.
+        max: usize,
+        /// Observed size.
+        actual: usize,
     },
-    /// The session task has already stopped accepting commands.
-    #[error("voice session is closed")]
-    Closed,
-    /// The session is not ready to send media.
-    #[error("voice session is not active")]
-    NotActive,
-    /// The transport sequence reached its non-wrapping upper bound.
-    #[error("voice transport sequence is exhausted")]
-    SequenceExhausted,
-    /// The server or control plane revoked this voice session.
-    #[error("voice session was revoked: {0:?}")]
-    Revoked(RevocationReason),
+    /// Media payload was empty or exceeded the session's `max_payload`.
+    #[error("invalid media payload length: {actual} (max {max})")]
+    InvalidPayloadLength {
+        /// Maximum allowed payload size.
+        max: usize,
+        /// Observed payload size.
+        actual: usize,
+    },
+    /// Media stream type was `0` (reserved for control packets).
+    #[error("media stream_type 0 is reserved for control frames")]
+    ReservedStreamType,
+    /// Outer magic prefix or protocol version did not match ZVX1 v1.
+    #[error("invalid ZVX1 header")]
+    InvalidHeader,
+    /// Packet session ID did not match the active voice session.
+    #[error("packet session ID mismatch")]
+    SessionMismatch,
+    /// Control frame opcode or payload size was invalid.
+    #[error("invalid ZVX1 control frame")]
+    InvalidControlFrame,
+    /// Media header flags were non-zero or speaker ID was invalid.
+    #[error("invalid ZVX1 media frame")]
+    InvalidMediaFrame,
+    /// AES-256-GCM encryption or authentication failed.
+    #[error("AEAD authentication failed")]
+    AuthenticationFailed,
 }
 
-/// Errors raised while encoding or validating one UDP datagram.
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
-pub enum PacketError {
-    /// The datagram is shorter than its required outer or channel header.
-    #[error("voice datagram is truncated")]
-    Truncated,
-    /// The datagram exceeds the protocol's hard 1200-byte limit.
-    #[error("voice datagram exceeds 1200 bytes")]
-    Oversized,
-    /// The four-byte datagram magic is not `ZVX1`.
-    #[error("voice datagram has invalid magic")]
-    InvalidMagic,
-    /// The datagram uses a protocol version other than v1.
-    #[error("unsupported voice protocol version {0}")]
-    UnsupportedVersion(u8),
-    /// Reserved outer or channel flag bits were set.
-    #[error("voice datagram contains unsupported flags")]
-    InvalidFlags,
-    /// The packet session identifier does not match this voice session.
-    #[error("voice datagram belongs to another session")]
-    WrongSession,
-    /// Sequence zero is reserved and is never accepted.
-    #[error("voice transport sequence must start at one")]
-    SequenceZero,
-    /// AES-GCM authentication failed.
-    #[error("voice datagram authentication failed")]
-    AuthenticationFailed,
-    /// A heartbeat or revocation subheader had an invalid shape.
-    #[error("voice heartbeat or revocation packet is malformed")]
-    InvalidControlPacket,
-    /// A media packet had no positive speaker Snowflake.
-    #[error("voice media packet has an invalid speaker id")]
-    InvalidSpeaker,
-    /// A stream type is not a registered business stream for this session.
-    #[error("voice stream type {0} is not registered")]
-    UnknownStreamType(u8),
-    /// A media payload was empty for a registered business stream.
-    #[error("voice media payload must be non-empty")]
-    EmptyPayload,
-    /// A media payload exceeds the negotiated or protocol hard limit.
-    #[error("voice media payload is {actual} bytes, maximum is {maximum}")]
-    PayloadTooLarge {
-        /// Actual encoded payload length.
-        actual: usize,
-        /// Maximum length accepted for this session.
-        maximum: usize,
-    },
-    /// A caller attempted to use the reserved heartbeat stream for media.
-    #[error("voice stream type zero is reserved for heartbeat and revocation")]
-    HeartbeatStream,
+/// Errors raised while starting or using a [`crate::VoiceSession`].
+#[derive(Debug, Error)]
+pub enum VoiceError {
+    /// Session configuration was invalid.
+    #[error("invalid voice session configuration: {0}")]
+    InvalidConfig(String),
+    /// UDP socket bind or I/O failed.
+    #[error("UDP socket error: {0}")]
+    Io(#[from] std::io::Error),
+    /// Packet framing failed.
+    #[error(transparent)]
+    Packet(#[from] PacketError),
+    /// Outbound media queue was full (caller may drop frame without blocking audio thread).
+    #[error("outbound voice queue full")]
+    QueueFull,
+    /// Voice session has already closed or been revoked.
+    #[error("voice session is closed")]
+    Closed,
 }
