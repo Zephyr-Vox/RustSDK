@@ -118,6 +118,9 @@ impl ServerCertVerifier for PinnedServerCertVerifier {
         _ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, TlsError> {
+        let certificate = ParsedCertificate::try_from(end_entity)
+            .map_err(|_| TlsVerificationFailure::InvalidCertificate.into_tls_error())?;
+
         let Some((spki_digest, not_before, not_after)) =
             parse_spki_and_validity(end_entity.as_ref())
         else {
@@ -132,8 +135,6 @@ impl ServerCertVerifier for PinnedServerCertVerifier {
             .into_tls_error());
         }
 
-        let certificate = ParsedCertificate::try_from(end_entity)
-            .map_err(|_| TlsVerificationFailure::InvalidCertificate.into_tls_error())?;
         verify_server_name(&certificate, server_name)
             .map_err(|_| TlsVerificationFailure::InvalidCertificate.into_tls_error())?;
 
@@ -180,41 +181,72 @@ impl ServerCertVerifier for PinnedServerCertVerifier {
 }
 
 fn parse_spki_and_validity(certificate: &[u8]) -> Option<([u8; 32], i64, i64)> {
-    let (tag, cert_start, cert_end, cert_next) = read_tlv(certificate, 0)?;
-    if tag != 0x30 || cert_next != certificate.len() {
+    let (tag, cert_start, cert_end) = read_tlv(certificate, 0)?;
+    if tag != 0x30 || cert_end != certificate.len() {
         return None;
     }
-    let (tag, tbs_start, tbs_end, _) = read_tlv(&certificate[cert_start..cert_end], 0)?;
-    if tag != 0x30 {
+    let cert_body = &certificate[cert_start..cert_end];
+    let (tbs_tag, tbs_start, tbs_end) = read_tlv(cert_body, 0)?;
+    if tbs_tag != 0x30 {
         return None;
     }
-    let tbs = &certificate[cert_start + tbs_start..cert_start + tbs_end];
+    // Verify signatureAlgorithm (SEQUENCE) and signatureValue (BIT STRING) follow TBSCertificate.
+    let (sig_alg_tag, _, sig_alg_end) = read_tlv(cert_body, tbs_end)?;
+    if sig_alg_tag != 0x30 {
+        return None;
+    }
+    let (sig_val_tag, _, sig_val_end) = read_tlv(cert_body, sig_alg_end)?;
+    if sig_val_tag != 0x03 || sig_val_end != cert_body.len() {
+        return None;
+    }
+
+    let tbs = &cert_body[tbs_start..tbs_end];
     let mut offset = 0;
-    if read_tlv(tbs, offset)?.0 == 0xa0 {
-        offset = read_tlv(tbs, offset)?.3;
+    // Optional [0] EXPLICIT Version
+    let (first_tag, _, first_end) = read_tlv(tbs, offset)?;
+    if first_tag == 0xa0 {
+        offset = first_end;
     }
-    for _ in 0..3 {
-        offset = read_tlv(tbs, offset)?.3;
+    // serialNumber (INTEGER), signature (SEQUENCE), issuer (SEQUENCE)
+    let (serial_tag, _, serial_end) = read_tlv(tbs, offset)?;
+    if serial_tag != 0x02 {
+        return None;
     }
-    let (val_tag, val_start, val_end, val_next) = read_tlv(tbs, offset)?;
+    let (sig_tag, _, sig_end) = read_tlv(tbs, serial_end)?;
+    if sig_tag != 0x30 {
+        return None;
+    }
+    let (issuer_tag, _, issuer_end) = read_tlv(tbs, sig_end)?;
+    if issuer_tag != 0x30 {
+        return None;
+    }
+    offset = issuer_end;
+
+    // validity (SEQUENCE { notBefore Time, notAfter Time })
+    let (val_tag, val_start, val_end) = read_tlv(tbs, offset)?;
     if val_tag != 0x30 {
         return None;
     }
     let validity = &tbs[val_start..val_end];
-    let (nb_tag, nb_start, nb_end, nb_next) = read_tlv(validity, 0)?;
-    let (na_tag, na_start, na_end, na_next) = read_tlv(validity, nb_next)?;
-    if na_next != validity.len() {
+    let (nb_tag, nb_start, nb_end) = read_tlv(validity, 0)?;
+    let (na_tag, na_start, na_end) = read_tlv(validity, nb_end)?;
+    if na_end != validity.len() {
         return None;
     }
     let not_before = parse_x509_time(nb_tag, &validity[nb_start..nb_end])?;
     let not_after = parse_x509_time(na_tag, &validity[na_start..na_end])?;
-    offset = val_next;
-    offset = read_tlv(tbs, offset)?.3;
-    let (spki_tag, _, _, spki_next) = read_tlv(tbs, offset)?;
+
+    // subject (SEQUENCE)
+    let (subj_tag, _, subj_end) = read_tlv(tbs, val_end)?;
+    if subj_tag != 0x30 {
+        return None;
+    }
+    // subjectPublicKeyInfo (SEQUENCE)
+    let (spki_tag, _, spki_end) = read_tlv(tbs, subj_end)?;
     if spki_tag != 0x30 {
         return None;
     }
-    let digest = Sha256::digest(&tbs[offset..spki_next]);
+    let digest = Sha256::digest(&tbs[subj_end..spki_end]);
     Some((digest.into(), not_before, not_after))
 }
 
@@ -253,7 +285,7 @@ fn parse_x509_time(tag: u8, bytes: &[u8]) -> Option<i64> {
     let minute = parse_digits(&rest[6..8])?;
     let second = parse_digits(&rest[8..10])?;
     if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+        || !(1..=days_in_month(year, month)).contains(&day)
         || !(0..=23).contains(&hour)
         || !(0..=59).contains(&minute)
         || !(0..=59).contains(&second)
@@ -262,6 +294,18 @@ fn parse_x509_time(tag: u8, bytes: &[u8]) -> Option<i64> {
     }
     let days = days_from_civil(year, month, day);
     Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
@@ -274,19 +318,31 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn read_tlv(input: &[u8], offset: usize) -> Option<(u8, usize, usize, usize)> {
+fn read_tlv(input: &[u8], offset: usize) -> Option<(u8, usize, usize)> {
     let tag = *input.get(offset)?;
     let length_byte = *input.get(offset + 1)?;
     let (length, content_start) = if length_byte & 0x80 == 0 {
         (length_byte as usize, offset + 2)
     } else {
         let length_bytes = (length_byte & 0x7f) as usize;
-        if length_bytes == 0 || length_bytes > 8 {
+        if length_bytes == 0 || length_bytes > std::mem::size_of::<usize>() {
+            return None;
+        }
+        let slice = input.get(offset + 2..offset + 2 + length_bytes)?;
+        // Reject non-canonical DER lengths with leading zero byte.
+        if slice[0] == 0 {
             return None;
         }
         let mut length = 0_usize;
-        for byte in input.get(offset + 2..offset + 2 + length_bytes)? {
-            length = length.checked_shl(8)?.checked_add(*byte as usize)?;
+        for &byte in slice {
+            if length > (usize::MAX >> 8) {
+                return None;
+            }
+            length = (length << 8) | (byte as usize);
+        }
+        // Reject non-minimal long form for lengths < 128.
+        if length < 128 {
+            return None;
         }
         (length, offset + 2 + length_bytes)
     };
@@ -294,7 +350,7 @@ fn read_tlv(input: &[u8], offset: usize) -> Option<(u8, usize, usize, usize)> {
     if content_end > input.len() {
         return None;
     }
-    Some((tag, content_start, content_end, content_end))
+    Some((tag, content_start, content_end))
 }
 
 #[cfg(test)]
@@ -358,5 +414,18 @@ mod tests {
                 actual: expected,
             })
         );
+    }
+
+    #[test]
+    fn der_and_x509_time_reject_non_canonical_lengths_and_impossible_dates() {
+        // Long-form length encoding for value < 128 must be rejected.
+        assert!(read_tlv(&[0x04, 0x81, 0x01, 0x00], 0).is_none());
+        // Leading zero in long-form length must be rejected.
+        assert!(read_tlv(&[0x04, 0x82, 0x00, 0x80], 0).is_none());
+        // Impossible calendar dates must be rejected.
+        assert!(parse_x509_time(0x17, b"260231000000Z").is_none());
+        assert!(parse_x509_time(0x17, b"260229000000Z").is_none()); // 2026 is not leap
+        assert!(parse_x509_time(0x17, b"240229000000Z").is_some()); // 2024 is leap
+        assert!(parse_x509_time(0x17, b"260431000000Z").is_none());
     }
 }

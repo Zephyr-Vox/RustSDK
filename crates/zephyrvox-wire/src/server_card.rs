@@ -54,31 +54,49 @@ impl Fingerprint {
 
     /// Leniently parses a human-pasted SHA-256 fingerprint.
     ///
-    /// Accepts optional leading `sha256:` / `SHA256:` prefix, uppercase or
+    /// Accepts optional case-insensitive `sha256:` prefix, uppercase or
     /// lowercase hex digits, and `:`, `-`, or whitespace separators.
     pub fn parse(input: &str) -> Result<Self, ServerCardError> {
         let trimmed = input.trim();
-        let body = trimmed
-            .strip_prefix("sha256:")
-            .or_else(|| trimmed.strip_prefix("SHA256:"))
-            .or_else(|| trimmed.strip_prefix("Sha256:"))
-            .unwrap_or(trimmed);
+        let body = if trimmed
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sha256:"))
+        {
+            &trimmed[7..]
+        } else {
+            trimmed
+        };
 
-        let mut cleaned = String::with_capacity(64);
-        for ch in body.chars() {
-            if matches!(ch, ':' | '-' | ' ' | '\t' | '\r' | '\n') {
+        let mut output = [0_u8; 32];
+        let mut nibble_count = 0_usize;
+        let mut high = 0_u8;
+        for byte in body.bytes() {
+            if matches!(byte, b':' | b'-' | b' ' | b'\t' | b'\r' | b'\n') {
                 continue;
             }
-            if !ch.is_ascii_hexdigit() {
+            let Some(nibble) = zephyrvox_types::hex::decode_nibble(byte) else {
+                return Err(ServerCardError::InvalidFingerprint {
+                    value: input.to_owned(),
+                });
+            };
+            if nibble_count >= 64 {
                 return Err(ServerCardError::InvalidFingerprint {
                     value: input.to_owned(),
                 });
             }
-            cleaned.push(ch.to_ascii_lowercase());
+            if nibble_count % 2 == 0 {
+                high = nibble;
+            } else {
+                output[nibble_count / 2] = (high << 4) | nibble;
+            }
+            nibble_count += 1;
         }
-        Self::parse_canonical(&cleaned).map_err(|_| ServerCardError::InvalidFingerprint {
-            value: input.to_owned(),
-        })
+        if nibble_count != 64 {
+            return Err(ServerCardError::InvalidFingerprint {
+                value: input.to_owned(),
+            });
+        }
+        Ok(Self(output))
     }
 
     /// Strictly parses exactly 64 lowercase hexadecimal characters.
@@ -88,29 +106,17 @@ impl Fingerprint {
                 value: value.to_owned(),
             });
         }
-        let mut output = [0_u8; 32];
-        for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
-            let high =
-                lower_hex_value(pair[0]).ok_or_else(|| ServerCardError::InvalidFingerprint {
-                    value: value.to_owned(),
-                })?;
-            let low =
-                lower_hex_value(pair[1]).ok_or_else(|| ServerCardError::InvalidFingerprint {
-                    value: value.to_owned(),
-                })?;
-            output[index] = (high << 4) | low;
-        }
+        let output = zephyrvox_types::hex::decode_lower_exact::<32>(value).map_err(|_| {
+            ServerCardError::InvalidFingerprint {
+                value: value.to_owned(),
+            }
+        })?;
         Ok(Self(output))
     }
 
     /// Returns canonical 64-character lowercase hexadecimal text.
     pub fn to_hex(self) -> String {
-        let mut out = String::with_capacity(64);
-        for byte in self.0 {
-            out.push(hex_digit(byte >> 4));
-            out.push(hex_digit(byte & 0x0f));
-        }
-        out
+        zephyrvox_types::hex::encode_lower(&self.0)
     }
 
     /// Compares two fingerprints in constant time.
@@ -135,7 +141,8 @@ impl Hash for Fingerprint {
 
 impl fmt::Display for Fingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_hex())
+        let mut buf = [0_u8; 64];
+        f.write_str(zephyrvox_types::hex::encode_lower_into(&self.0, &mut buf))
     }
 }
 
@@ -149,7 +156,8 @@ impl FromStr for Fingerprint {
 
 impl Serialize for Fingerprint {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_hex())
+        let mut buf = [0_u8; 64];
+        serializer.serialize_str(zephyrvox_types::hex::encode_lower_into(&self.0, &mut buf))
     }
 }
 
@@ -158,18 +166,6 @@ impl<'de> Deserialize<'de> for Fingerprint {
         let raw = String::deserialize(deserializer)?;
         Self::parse(&raw).map_err(de::Error::custom)
     }
-}
-
-fn lower_hex_value(value: u8) -> Option<u8> {
-    match value {
-        b'0'..=b'9' => Some(value - b'0'),
-        b'a'..=b'f' => Some(value - b'a' + 10),
-        _ => None,
-    }
-}
-
-fn hex_digit(value: u8) -> char {
-    b"0123456789abcdef"[value as usize] as char
 }
 
 /// A parsed and validated CommunityServer connection card.

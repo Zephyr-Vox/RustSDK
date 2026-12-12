@@ -26,9 +26,6 @@ pub enum EnvelopeError {
     /// Server returned a non-`"ok"` semantic error envelope.
     #[error("{0}")]
     Protocol(#[from] Box<ProtocolError>),
-    /// Envelope succeeded (`"ok"`) but omitted required `data`.
-    #[error("successful response envelope omitted data")]
-    MissingData,
 }
 
 #[derive(Deserialize)]
@@ -58,21 +55,32 @@ pub fn decode_envelope<T: DeserializeOwned>(
     let mut details = serde_json::Value::Null;
 
     if let Some(data) = raw.data {
-        if let Some(obj) = data.as_object() {
-            if let Some(raw_fields) = obj.get("fields").and_then(|v| v.as_object()) {
-                for (k, v) in raw_fields {
-                    if let Some(msg) = v.as_str() {
-                        fields.insert(k.clone(), msg.to_owned());
+        match data {
+            serde_json::Value::Object(mut obj) => {
+                if matches!(obj.get("fields"), Some(serde_json::Value::Object(_)))
+                    && let Some(serde_json::Value::Object(raw_fields)) = obj.remove("fields")
+                {
+                    for (k, v) in raw_fields {
+                        match v {
+                            serde_json::Value::String(msg) => {
+                                fields.insert(k, msg);
+                            }
+                            other => {
+                                fields.insert(k, other.to_string());
+                            }
+                        }
                     }
                 }
+                if let Some(raw_details) = obj.remove("details") {
+                    details = raw_details;
+                } else if !obj.is_empty() {
+                    details = serde_json::Value::Object(obj);
+                }
             }
-            if let Some(raw_details) = obj.get("details") {
-                details = raw_details.clone();
-            } else if !obj.contains_key("fields") {
-                details = data;
+            other if !other.is_null() => {
+                details = other;
             }
-        } else if !data.is_null() {
-            details = data;
+            _ => {}
         }
     }
 

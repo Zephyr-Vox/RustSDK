@@ -53,19 +53,31 @@ impl ResponseMeta {
                 continue;
             }
             if name.eq_ignore_ascii_case(HEADER_ETAG) {
-                meta.etag = Etag::new(value).ok();
+                if let Ok(etag) = Etag::new(value) {
+                    meta.etag = Some(etag);
+                }
             } else if name.eq_ignore_ascii_case(HEADER_COMMAND_ID) {
-                meta.command_id = value.parse().ok();
+                if let Ok(cmd) = value.parse() {
+                    meta.command_id = Some(cmd);
+                }
             } else if name.eq_ignore_ascii_case(HEADER_STATE_CURSOR) {
-                meta.state_cursor = Cursor::new(value).ok();
+                if let Ok(cursor) = Cursor::new(value) {
+                    meta.state_cursor = Some(cursor);
+                }
             } else if name.eq_ignore_ascii_case(HEADER_STATE_EPOCH) {
-                meta.state_epoch = StreamEpoch::parse_hex(value).ok();
+                if let Ok(epoch) = StreamEpoch::parse_hex(value) {
+                    meta.state_epoch = Some(epoch);
+                }
             } else if name.eq_ignore_ascii_case(HEADER_STATE_GEID) {
-                meta.state_geid = value.parse().ok();
+                if let Ok(geid) = value.parse() {
+                    meta.state_geid = Some(geid);
+                }
             } else if name.eq_ignore_ascii_case(HEADER_SYNC_REQUIRED) {
                 meta.sync_required = value.eq_ignore_ascii_case("true");
             } else if name.eq_ignore_ascii_case(HEADER_RETRY_AFTER) {
-                meta.retry_after = parse_retry_after(value);
+                if let Some(delay) = parse_retry_after(value) {
+                    meta.retry_after = Some(delay);
+                }
             }
         }
         meta
