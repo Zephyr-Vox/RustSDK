@@ -6,7 +6,9 @@ use zephyrvox_types::{
     SnapshotState, Snowflake, StateSnapshot, StateVersion, StreamEpoch, StreamTypeId, TokenPair,
     UserPresence, Visibility, VoiceCodec, VoiceEndpoint, VoiceMetadata, VoiceStreamType,
 };
-use zephyrvox_wire::ServerCard;
+use zephyrvox_wire::{
+    API_PREFIX, PROTOCOL_VERSION, ServerCard, UDP_MAX_PACKET_SIZE, UDP_REPLAY_WINDOW,
+};
 
 /// Returns a plaintext local [`ServerCard`] targeting `127.0.0.1:8745`.
 pub fn sample_card() -> ServerCard {
@@ -22,7 +24,7 @@ pub fn sample_token_pair() -> TokenPair {
 /// Builds a complete Protocol v1 [`Metadata`] pointing voice UDP to `voice_port`.
 pub fn sample_metadata(voice_port: u16) -> Metadata {
     Metadata {
-        protocol_version: 1,
+        protocol_version: PROTOCOL_VERSION,
         server: ServerInfo {
             name: "ZephyrVox".to_owned(),
             version: "0.1.0".to_owned(),
@@ -31,9 +33,9 @@ pub fn sample_metadata(voice_port: u16) -> Metadata {
             registration_mode: RegistrationMode::Open,
             activation_required: false,
         },
-        avatar_base_path: "/api/v1/avatars".to_owned(),
+        avatar_base_path: format!("{API_PREFIX}/avatars"),
         realtime: RealtimeMetadata {
-            ws_path: "/api/v1/ws".to_owned(),
+            ws_path: format!("{API_PREFIX}/ws"),
             ping_interval_ms: 20_000,
             liveness_timeout_ms: 60_000,
             hello_timeout_ms: 10_000,
@@ -52,8 +54,8 @@ pub fn sample_metadata(voice_port: u16) -> Metadata {
             ping_interval_ms: 5_000,
             liveness_timeout_ms: 20_000,
             detach_grace_ms: 15_000,
-            replay_window: 128,
-            max_packet_size: 1200,
+            replay_window: UDP_REPLAY_WINDOW as u32,
+            max_packet_size: UDP_MAX_PACKET_SIZE,
             codecs: vec![VoiceCodec {
                 name: "opus".to_owned(),
                 clock_rate: 48_000,

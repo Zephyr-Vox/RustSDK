@@ -23,9 +23,9 @@ async fn testkit_drives_full_client_and_udp_voice_flow() {
     let ch_id = Snowflake::new(100).unwrap();
     let speaker = Snowflake::new(2).unwrap();
 
-    http.enqueue_ok(200, &sample_metadata(voice_port)).await;
-    http.enqueue_ok(200, &sample_snapshot(uid, ch_id)).await;
-    let mut ws_handle = ws.enqueue_session().await;
+    http.enqueue_ok(200, &sample_metadata(voice_port));
+    http.enqueue_ok(200, &sample_snapshot(uid, ch_id));
+    let mut ws_handle = ws.enqueue_session();
 
     let store = Arc::new(zephyrvox_sdk::MemoryCredentialStore::new());
     use zephyrvox_sdk::CredentialStore;
@@ -46,6 +46,7 @@ async fn testkit_drives_full_client_and_udp_voice_flow() {
     let hello = timeout(Duration::from_secs(2), ws_handle.recv_json())
         .await
         .unwrap()
+        .unwrap()
         .unwrap();
     assert_eq!(hello["type"], "sync.hello");
 
@@ -63,6 +64,7 @@ async fn testkit_drives_full_client_and_udp_voice_flow() {
 
     let join_req = timeout(Duration::from_secs(2), ws_handle.recv_json())
         .await
+        .unwrap()
         .unwrap()
         .unwrap();
     ws_handle.send_json(&serde_json::json!({
@@ -111,5 +113,49 @@ async fn testkit_drives_full_client_and_udp_voice_flow() {
     .await
     .unwrap();
 
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn testkit_helpers_record_tokens_and_return_errors_instead_of_panicking() {
+    let sid = VoiceSessionId::parse_hex("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee").unwrap();
+    let mut peer = MockUdpVoicePeer::bind(sid, None).await.unwrap();
+    let err = peer
+        .send_media(StreamTypeId::MIC, 1, Snowflake::new(2).unwrap(), b"x")
+        .await
+        .expect_err("send_media before handshake must return io::Error instead of panicking");
+    assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
+
+    let ws = MockWsConnector::new();
+    ws.enqueue_error(zephyrvox_sdk::RealtimeError::Transport(
+        "dial refused".to_owned(),
+    ));
+    let http = MockHttpTransport::new();
+    http.enqueue_ok_with_headers(
+        200,
+        vec![("X-Request-Id".to_owned(), "req-42".to_owned())],
+        &sample_metadata(peer.local_addr().port()),
+    );
+    let store = Arc::new(zephyrvox_sdk::MemoryCredentialStore::new());
+    use zephyrvox_sdk::CredentialStore;
+    store.save(&sample_token_pair()).await.unwrap();
+
+    let (client, _events) = Client::new(
+        ClientConfig::new(sample_card())
+            .with_runtime(tokio::runtime::Handle::current())
+            .with_credential_store(store)
+            .with_http_transport(Arc::new(http.clone()))
+            .with_ws_connector(Arc::new(ws.clone())),
+    )
+    .unwrap();
+
+    client.connect().await.unwrap();
+    let _ = timeout(Duration::from_millis(50), client.wait_until_live()).await;
+    assert_eq!(http.recorded_requests().len(), 1);
+    assert!(!ws.dialed_connections().is_empty());
+    assert_eq!(
+        ws.dialed_connections()[0].1.as_str(),
+        sample_token_pair().access_token().as_str()
+    );
     client.shutdown().await.unwrap();
 }
