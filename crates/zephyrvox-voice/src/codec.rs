@@ -185,13 +185,6 @@ impl PacketCodec {
             0
         };
         let total = UDP_OUTER_HEADER_SIZE + body_len + tag_len;
-        if total > UDP_MAX_PACKET_SIZE {
-            return Err(PacketError::PacketTooLarge {
-                max: UDP_MAX_PACKET_SIZE,
-                actual: total,
-            });
-        }
-
         write_outer_header(&mut out[..UDP_OUTER_HEADER_SIZE], self.session_id, seq);
         let body = &mut out[UDP_OUTER_HEADER_SIZE..UDP_OUTER_HEADER_SIZE + body_len];
         body[0] = media.stream_type.get();
@@ -211,12 +204,20 @@ impl PacketCodec {
         Ok(total)
     }
 
+    /// Pre-parses the outer header of an inbound s2c datagram to inspect its
+    /// session ID and transport sequence before spending CPU on AEAD decryption.
+    pub fn peek_s2c_seq(&self, packet: &[u8]) -> Result<u64, PacketError> {
+        let (session_id, seq) = parse_outer_header(packet)?;
+        if session_id != self.session_id {
+            return Err(PacketError::SessionMismatch);
+        }
+        Ok(seq)
+    }
+
     /// Decodes and authenticates one inbound s2c datagram in-place inside `buf`.
     ///
-    /// Note: The caller should apply anti-replay checks using the returned
-    /// sequence number (or pre-check the outer sequence via [`Self::peek_s2c_seq`]
-    /// before decrypting if desired; decrypting first ensures invalid packets
-    /// cannot advance replay state).
+    /// Callers may pre-check replay eligibility with [`Self::peek_s2c_seq`]
+    /// before decrypting, then advance replay state only after authentication succeeds.
     pub fn decode_s2c_in_place(&self, buf: &mut [u8]) -> Result<DecodedS2C, PacketError> {
         let (session_id, seq) = parse_outer_header(buf)?;
         if session_id != self.session_id {
@@ -357,6 +358,12 @@ impl PacketCodec {
             0
         };
         let total = UDP_OUTER_HEADER_SIZE + body_len + tag_len;
+        if total > UDP_MAX_PACKET_SIZE {
+            return Err(PacketError::PacketTooLarge {
+                max: UDP_MAX_PACKET_SIZE,
+                actual: total,
+            });
+        }
         let mut out = vec![0_u8; total];
         write_outer_header(&mut out[..UDP_OUTER_HEADER_SIZE], self.session_id, seq);
         let body = &mut out[UDP_OUTER_HEADER_SIZE..UDP_OUTER_HEADER_SIZE + body_len];
@@ -384,6 +391,12 @@ impl PacketCodec {
         }
         if stream_type.is_control() {
             return Err(PacketError::ReservedStreamType);
+        }
+        if payload.is_empty() || payload.len() > self.max_payload {
+            return Err(PacketError::InvalidPayloadLength {
+                max: self.max_payload,
+                actual: payload.len(),
+            });
         }
         let body_len = UDP_S2C_MEDIA_HEADER_SIZE + payload.len();
         let tag_len = if self.is_encrypted() {
@@ -469,10 +482,10 @@ impl PacketCodec {
             return Err(PacketError::InvalidMediaFrame);
         }
         let payload = &body[UDP_C2S_MEDIA_HEADER_SIZE..];
-        if payload.is_empty() {
+        if payload.is_empty() || payload.len() > self.max_payload {
             return Err(PacketError::InvalidPayloadLength {
                 max: self.max_payload,
-                actual: 0,
+                actual: payload.len(),
             });
         }
         Ok(DecodedC2S::Media {

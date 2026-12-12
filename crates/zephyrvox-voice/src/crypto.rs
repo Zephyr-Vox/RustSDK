@@ -65,7 +65,7 @@ impl DirectionKeys {
 }
 
 /// Computes the deterministic 96-bit AES-GCM nonce for one transport sequence (`4B zero || 8B be64(seq)`).
-pub fn nonce_for(sequence: u64) -> [u8; 12] {
+pub(crate) fn nonce_for(sequence: u64) -> [u8; 12] {
     let mut nonce = [0_u8; 12];
     nonce[4..].copy_from_slice(&sequence.to_be_bytes());
     nonce
@@ -93,6 +93,12 @@ pub(crate) fn seal_in_place(
 ) -> Result<(), PacketError> {
     if sequence == 0 {
         return Err(PacketError::SequenceZero);
+    }
+    let required = header_len + body_len + UDP_AEAD_TAG_SIZE;
+    if packet.len() < required {
+        return Err(PacketError::PacketTooShort {
+            actual: packet.len(),
+        });
     }
     let (header, rest) = packet.split_at_mut(header_len);
     let (body, tag_slot) = rest.split_at_mut(body_len);

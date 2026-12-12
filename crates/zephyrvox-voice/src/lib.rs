@@ -22,6 +22,6 @@ pub use codec::{DecodedS2C, PacketCodec};
 #[cfg(any(test, feature = "test-helpers"))]
 pub use codec::DecodedC2S;
 pub use config::VoiceSessionConfig;
-pub use crypto::{SessionKey, nonce_for};
+pub use crypto::SessionKey;
 pub use error::{PacketError, VoiceError};
 pub use session::VoiceSession;

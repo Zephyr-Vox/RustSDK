@@ -89,6 +89,16 @@ impl VoiceSessionConfig {
         self
     }
 
+    /// Returns the effective `max_payload` clamped to the ZVX1 protocol ceiling.
+    pub fn effective_max_payload(&self) -> usize {
+        let ceiling = PacketCodec::protocol_max_payload(self.key.is_some());
+        if self.max_payload == 0 {
+            ceiling
+        } else {
+            self.max_payload.min(ceiling)
+        }
+    }
+
     /// Validates configuration invariants before binding a UDP socket.
     pub(crate) fn validate(&self) -> Result<(), VoiceError> {
         if self.remote_addr.port() == 0 {
@@ -107,6 +117,11 @@ impl VoiceSessionConfig {
         {
             return Err(VoiceError::InvalidConfig(
                 "voice timings must be positive".to_owned(),
+            ));
+        }
+        if self.ping_interval >= self.liveness_timeout {
+            return Err(VoiceError::InvalidConfig(
+                "ping_interval must be strictly less than liveness_timeout".to_owned(),
             ));
         }
         if self.outbound_capacity == 0 || self.inbound_capacity == 0 {

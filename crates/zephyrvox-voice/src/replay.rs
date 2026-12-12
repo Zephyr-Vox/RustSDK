@@ -1,3 +1,8 @@
+use zephyrvox_wire::UDP_REPLAY_WINDOW;
+
+const _: () = assert!(UDP_REPLAY_WINDOW == 128);
+const WINDOW_SIZE: u64 = UDP_REPLAY_WINDOW as u64;
+
 /// 128-packet sliding anti-replay window for server-to-client UDP transport sequences.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ReplayWindow {
@@ -6,7 +11,7 @@ pub(crate) struct ReplayWindow {
 }
 
 impl ReplayWindow {
-    /// Checks whether `sequence` is unseen and within the 128-packet window without mutating state.
+    /// Checks whether `sequence` is unseen and within the sliding window without mutating state.
     pub(crate) fn would_accept(&self, sequence: u64) -> bool {
         if sequence == 0 {
             return false;
@@ -15,7 +20,7 @@ impl ReplayWindow {
             return true;
         }
         let offset = self.high - sequence;
-        if offset >= 128 {
+        if offset >= WINDOW_SIZE {
             return false;
         }
         let word = (offset / 64) as usize;
@@ -30,7 +35,7 @@ impl ReplayWindow {
         }
         if sequence > self.high {
             let shift = sequence - self.high;
-            if shift >= 128 {
+            if shift >= WINDOW_SIZE {
                 self.bits = [0, 0];
             } else {
                 self.shift_left(shift as u32);
@@ -57,5 +62,36 @@ impl ReplayWindow {
             }
             _ => unreachable!("large shifts handled by accept"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_window_handles_order_duplicates_edges_and_jumps() {
+        let mut w = ReplayWindow::default();
+        assert!(!w.accept(0));
+        assert!(w.accept(1));
+        assert!(!w.accept(1));
+
+        // Out-of-order within window accepted once.
+        assert!(w.accept(100));
+        assert!(w.accept(50));
+        assert!(!w.accept(50));
+        assert!(w.accept(2));
+        assert!(!w.accept(2));
+
+        // Sequence right at boundary (128 behind high=130 -> seq=2) is rejected.
+        assert!(w.accept(130));
+        assert!(!w.accept(2)); // offset = 128 -> outside window
+        assert!(w.accept(3)); // offset = 127 -> inside window
+        assert!(!w.accept(3));
+
+        // Large jump resets bitmap cleanly.
+        assert!(w.accept(1000));
+        assert!(!w.accept(872));
+        assert!(w.accept(873));
     }
 }
