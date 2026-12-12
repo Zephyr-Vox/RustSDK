@@ -1,166 +1,155 @@
 use serde::{Deserialize, Serialize};
+use zephyrvox_types::{EntityVersion, Etag, MuteKind, Scope, Snowflake};
+use zephyrvox_wire::Page;
 
-use crate::pagination::query_path;
 use crate::{
-    ApiClient, ApiResponse, HttpError, HttpMethod, Page, RequestOptions, client::AuthRequirement,
+    ApiClient, ApiResponse, HttpError, HttpMethod, PageQuery, pagination::format_query_path,
 };
-use zephyrvox_types::Snowflake;
 
-/// Server, group, or channel scope used by moderation endpoints.
+/// Moderation mute record returned by `/api/v1/mutes`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModerationScope {
-    /// Scope kind: `server`, `group`, or `channel`.
-    #[serde(rename = "type")]
-    pub kind: String,
-    /// Group or channel identifier; omitted for server scope.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<Snowflake>,
-}
-
-/// Mute resource returned by the moderation control plane.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Mute {
-    /// Mute identifier.
+    /// Mute Snowflake ID.
     pub id: Snowflake,
-    /// Scope where the mute applies.
-    pub scope: ModerationScope,
-    /// Muted user identifier.
+    /// Target scope (`server`, `group`, or `channel`).
+    pub scope: Scope,
+    /// Muted user ID.
     pub user_id: Snowflake,
-    /// Mute kind, normally `text`, `voice`, or `desktop_audio`.
-    pub kind: String,
-    /// Expiry in Unix milliseconds, or `None` for an indefinite mute.
+    /// Muted category (`text`, `voice`, `desktop_audio`).
+    pub kind: MuteKind,
+    /// Optional expiration Unix millisecond timestamp.
     pub expires_at: Option<i64>,
-    /// Human-readable moderation reason.
+    /// Reason text.
     pub reason: String,
-    /// Creation time in Unix milliseconds.
+    /// Creation timestamp in Unix milliseconds.
     pub created_at: i64,
-    /// Strong resource version returned by the server.
-    pub version: String,
+    /// Monotonic entity version.
+    pub version: EntityVersion,
+    /// Strong entity tag for `If-Match`.
+    pub etag: Etag,
 }
 
-/// Request body for creating a mute.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Query filter for `GET /api/v1/mutes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListMutesQuery {
+    /// Target moderation scope (required by the server).
+    pub scope: Scope,
+    /// Optional muted user filter.
+    pub user_id: Option<Snowflake>,
+    /// Optional mute category filter.
+    pub kind: Option<MuteKind>,
+    /// Pagination options.
+    pub page: PageQuery,
+}
+
+impl ListMutesQuery {
+    /// Creates a mute list query for one exact [`Scope`].
+    pub const fn new(scope: Scope) -> Self {
+        Self {
+            scope,
+            user_id: None,
+            kind: None,
+            page: PageQuery::new(50, 0),
+        }
+    }
+}
+
+/// Request payload for `POST /api/v1/mutes`.
+#[derive(Debug, Clone, Serialize)]
 pub struct CreateMuteRequest {
-    /// Scope where the mute applies.
-    pub scope: ModerationScope,
-    /// User to mute.
+    /// Target scope.
+    pub scope: Scope,
+    /// Target user ID.
     pub user_id: Snowflake,
-    /// Mute kind.
-    pub kind: String,
-    /// Optional expiry in Unix milliseconds.
+    /// Mute category.
+    pub kind: MuteKind,
+    /// Optional expiration Unix millisecond timestamp (`None` = indefinite).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
-    /// Optional moderation reason.
+    /// Optional reason text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
-/// Partial mute update. `Some(None)` explicitly clears an expiry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+/// Request payload for `PATCH /api/v1/mutes/:id`.
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct UpdateMuteRequest {
-    /// Expiry update; omitted preserves it and null clears it.
+    /// Optional updated reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Optional updated expiration (`Some(None)` makes indefinite, `Some(Some(ms))` sets timestamp).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Option<i64>>,
-    /// Replacement reason.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
 }
 
-/// Typed accessor for moderation mute endpoints.
+/// Moderation mutes domain API (`/api/v1/mutes*`) with compile-time `If-Match` safety.
 pub struct ModerationApi<'a> {
     client: &'a ApiClient,
 }
 
-impl ApiClient {
-    /// Returns the moderation resource accessor.
-    pub fn moderation(&self) -> ModerationApi<'_> {
-        ModerationApi { client: self }
+impl<'a> ModerationApi<'a> {
+    pub(crate) fn new(client: &'a ApiClient) -> Self {
+        Self { client }
     }
-}
 
-impl ModerationApi<'_> {
-    /// Lists mutes for one exact scope and optional target filters.
-    pub async fn list(
-        &self,
-        scope: ModerationScope,
-        user_id: Option<Snowflake>,
-        kind: Option<&str>,
-        limit: u32,
-        offset: u32,
-    ) -> Result<ApiResponse<Page<Mute>>, HttpError> {
-        let mut parameters = vec![
-            ("scope_type", scope.kind.clone()),
-            ("limit", limit.to_string()),
-            ("offset", offset.to_string()),
-        ];
-        if let Some(scope_id) = scope.id {
-            parameters.push(("scope_id", scope_id.to_string()));
+    /// Lists moderation mutes (`GET /api/v1/mutes`).
+    pub async fn list(&self, query: ListMutesQuery) -> Result<ApiResponse<Page<Mute>>, HttpError> {
+        let mut pairs = vec![("scope_type", query.scope.scope_type().to_owned())];
+        if let Some(id) = query.scope.id() {
+            pairs.push(("scope_id", id.to_string()));
         }
-        if let Some(user_id) = user_id {
-            parameters.push(("user_id", user_id.to_string()));
+        if let Some(user_id) = query.user_id {
+            pairs.push(("user_id", user_id.to_string()));
         }
-        if let Some(kind) = kind {
-            parameters.push(("kind", kind.to_owned()));
+        if let Some(kind) = query.kind {
+            pairs.push(("kind", kind.as_str().to_owned()));
         }
-        let path = query_path("mutes", parameters);
-        let request = self
-            .client
-            .empty_request(HttpMethod::Get, &path, RequestOptions::new())?;
+        query.page.append_pairs(&mut pairs);
+        let path = format_query_path("mutes", &pairs);
         self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(HttpMethod::Get, &path, None::<&()>, None, false)
             .await
     }
 
-    /// Creates a mute and returns the committed state metadata.
-    pub async fn create(
-        &self,
-        input: CreateMuteRequest,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<Mute>, HttpError> {
-        let mut options = options;
-        options.ensure_idempotency();
-        let request = self
-            .client
-            .json_request(HttpMethod::Post, "mutes", &input, options)?;
+    /// Creates a moderation mute (`POST /api/v1/mutes`).
+    pub async fn create(&self, request: CreateMuteRequest) -> Result<ApiResponse<Mute>, HttpError> {
         self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(HttpMethod::Post, "mutes", Some(&request), None, true)
             .await
     }
 
-    /// Updates a mute after the caller supplies its current ETag in options.
+    /// Updates a mute (`PATCH /api/v1/mutes/:id`), requiring its current [`Etag`].
     pub async fn update(
         &self,
-        mute_id: Snowflake,
-        input: UpdateMuteRequest,
-        options: RequestOptions,
+        id: Snowflake,
+        if_match: &Etag,
+        request: UpdateMuteRequest,
     ) -> Result<ApiResponse<Mute>, HttpError> {
-        options.require_if_match()?;
-        let mut options = options;
-        options.ensure_idempotency();
-        let path = format!("mutes/{mute_id}");
-        let request = self
-            .client
-            .json_request(HttpMethod::Patch, &path, &input, options)?;
         self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(
+                HttpMethod::Patch,
+                &format!("mutes/{id}"),
+                Some(&request),
+                Some(if_match),
+                true,
+            )
             .await
     }
 
-    /// Deletes a mute after the caller supplies its current ETag in options.
+    /// Removes a mute (`DELETE /api/v1/mutes/:id`), requiring its current [`Etag`].
     pub async fn delete(
         &self,
-        mute_id: Snowflake,
-        options: RequestOptions,
+        id: Snowflake,
+        if_match: &Etag,
     ) -> Result<ApiResponse<()>, HttpError> {
-        options.require_if_match()?;
-        let mut options = options;
-        options.ensure_idempotency();
-        let path = format!("mutes/{mute_id}");
-        let request = self
-            .client
-            .empty_request(HttpMethod::Delete, &path, options)?;
         self.client
-            .send_no_content(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_no_content_authed(
+                HttpMethod::Delete,
+                &format!("mutes/{id}"),
+                None::<&()>,
+                Some(if_match),
+                true,
+            )
             .await
     }
 }

@@ -1,166 +1,333 @@
-use std::time::Duration;
-
-use crate::{
-    BoxFuture,
-    errors::HttpError,
-    request::{HttpMethod, HttpRequest, HttpResponse},
-    tls_pin::{TlsVerificationFailure, extract_tls_failure, pinned_client_config},
+use std::{
+    error::Error as StdError,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
 };
-use zephyrvox_wire::ServerCard;
 
-/// The transport boundary used by [`crate::ApiClient`] and fake HTTP tests.
-///
-/// Implementations must send the request exactly as supplied and return the
-/// complete response body.  The trait is object-safe so an application can
-/// inject a test server, an instrumented transport, or a different async HTTP
-/// implementation.  Implementations are shared across client clones and must
-/// therefore be safe for concurrent calls.
-pub trait HttpTransport: Send + Sync {
-    /// Sends one fully formed request and returns its complete response.
-    ///
-    /// The returned future is owned by the caller and may outlive the borrow of
-    /// the transport only for as long as the transport itself remains alive.
-    /// Authentication, refresh, response-envelope decoding, and endpoint
-    /// validation are handled by [`crate::ApiClient`], not by this trait.
-    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, HttpError>>;
+use bytes::Bytes;
+use http_body::{Body as HttpBody, Frame, SizeHint};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use tokio::sync::watch;
+use url::Url;
+use zephyrvox_wire::{
+    HEADER_IDEMPOTENCY_KEY, ServerCard, TransportScheme,
+    tls::{TlsVerificationFailure, extract_tls_failure, pinned_client_config},
+};
+
+use crate::{BoxFuture, HttpError};
+
+const UPLOAD_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Supported HTTP methods for Protocol v1 requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpMethod {
+    /// `GET`
+    Get,
+    /// `POST`
+    Post,
+    /// `PUT`
+    Put,
+    /// `PATCH`
+    Patch,
+    /// `DELETE`
+    Delete,
 }
 
-/// The production Tokio/reqwest HTTP transport.
-///
-/// A transport is bound to one [`ServerCard`].  Every request must use the
-/// card's exact scheme, host, and port and must not contain URL userinfo or a
-/// fragment.  TLS cards additionally install a certificate verifier that
-/// checks hostname, validity, and the card's SPKI fingerprint during the
-/// handshake. Redirects are disabled so a server cannot move a request away
-/// from the card's authority or downgrade its transport policy. There is no
-/// insecure certificate-bypass mode.
-#[derive(Clone)]
+impl HttpMethod {
+    fn into_reqwest(self) -> reqwest::Method {
+        match self {
+            Self::Get => reqwest::Method::GET,
+            Self::Post => reqwest::Method::POST,
+            Self::Put => reqwest::Method::PUT,
+            Self::Patch => reqwest::Method::PATCH,
+            Self::Delete => reqwest::Method::DELETE,
+        }
+    }
+
+    /// Reports whether this method is naturally safe to retry on a dead keep-alive socket.
+    pub const fn is_safe_read(self) -> bool {
+        matches!(self, Self::Get)
+    }
+}
+
+/// Real-time upload progress snapshot emitted during streaming uploads (such as avatar uploads).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UploadProgress {
+    /// Number of bytes handed to the transport so far.
+    pub sent_bytes: u64,
+    /// Total byte length of the upload body.
+    pub total_bytes: u64,
+}
+
+impl UploadProgress {
+    /// Returns completion fraction in `0.0..=1.0`.
+    pub fn fraction(&self) -> f32 {
+        if self.total_bytes == 0 {
+            1.0
+        } else {
+            (self.sent_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+        }
+    }
+}
+
+/// Low-level HTTP request passed to an [`HttpTransport`].
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    /// HTTP method.
+    pub method: HttpMethod,
+    /// Fully resolved target URL.
+    pub url: Url,
+    /// Request headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+    /// Optional request body bytes (`Bytes` clones in O(1)).
+    pub body: Option<Bytes>,
+}
+
+impl HttpRequest {
+    /// Reports whether retrying once on a stale keep-alive connection error is protocol-safe.
+    pub fn is_retryable_on_stale_connection(&self) -> bool {
+        self.method.is_safe_read()
+            || self
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case(HEADER_IDEMPOTENCY_KEY))
+    }
+}
+
+/// Low-level HTTP response returned by an [`HttpTransport`].
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    /// Numeric HTTP status code.
+    pub status: u16,
+    /// Response headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+    /// Raw response body bytes.
+    pub body: Bytes,
+}
+
+/// Object-safe HTTP transport abstraction allowing production `reqwest` or mock test transports.
+pub trait HttpTransport: Send + Sync {
+    /// Sends one standard request and buffers the full response body.
+    fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, HttpError>>;
+
+    /// Sends one request while reporting chunked body transmission progress.
+    ///
+    /// Default implementation reports 100% completion and delegates to [`Self::send`].
+    fn send_with_progress(
+        &self,
+        request: HttpRequest,
+        progress: Option<watch::Sender<UploadProgress>>,
+    ) -> BoxFuture<'_, Result<HttpResponse, HttpError>> {
+        let total = request.body.as_ref().map_or(0, |b| b.len() as u64);
+        Box::pin(async move {
+            let response = self.send(request).await?;
+            if let Some(tx) = progress {
+                let _ = tx.send(UploadProgress {
+                    sent_bytes: total,
+                    total_bytes: total,
+                });
+            }
+            Ok(response)
+        })
+    }
+}
+
+/// Production HTTP/1.1 + HTTP/2 transport backed by `reqwest` and shared SPKI TLS pinning.
+#[derive(Clone, Debug)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
-    expected_scheme: &'static str,
-    expected_host: String,
-    expected_port: u16,
 }
 
 impl ReqwestTransport {
-    /// Creates a transport whose TLS mode follows the server card.
+    /// Builds a hardened `reqwest` client configured for `card`.
     ///
-    /// `timeout` is passed to reqwest as the whole-request timeout.  Plain
-    /// cards use ordinary HTTP.  TLS cards use the pinned rustls verifier and
-    /// therefore may connect to a self-signed or CA-signed CommunityServer
-    /// certificate only when its SPKI fingerprint matches the card.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HttpError::Transport`] if the TLS/HTTP client cannot be built.
-    pub fn new(card: &ServerCard, timeout: Duration) -> Result<Self, HttpError> {
+    /// Applies:
+    /// - 10s connect timeout + configurable request timeout
+    /// - 30s TCP keepalive + 20s HTTP/2 keepalive while idle
+    /// - Strict SPKI pin verification via [`zephyrvox_wire::tls`] when `card` uses `zephyrvoxs://`
+    pub fn new(card: &ServerCard, request_timeout: Duration) -> Result<Self, HttpError> {
         let mut builder = reqwest::Client::builder()
-            .timeout(timeout)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(request_timeout)
+            .tcp_keepalive(Duration::from_secs(30))
+            .http2_keep_alive_interval(Duration::from_secs(20))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(true)
             .redirect(reqwest::redirect::Policy::none());
-        if let Some(fingerprint) = card.fingerprint() {
-            let config = pinned_client_config(fingerprint)?;
-            builder = builder.use_preconfigured_tls(config);
+
+        if card.scheme() == TransportScheme::Tls {
+            let fp = card.fingerprint().ok_or_else(|| {
+                HttpError::InvalidRequest("TLS server card missing SPKI fingerprint".to_owned())
+            })?;
+            let tls_cfg = pinned_client_config(fp)
+                .map_err(|err| HttpError::Transport(format!("invalid TLS configuration: {err}")))?;
+            builder = builder.use_preconfigured_tls(tls_cfg);
         }
+
         let client = builder
             .build()
-            .map_err(|error| HttpError::Transport(error.to_string()))?;
-        Ok(Self {
-            client,
-            expected_scheme: if card.scheme().is_tls() {
-                "https"
-            } else {
-                "http"
-            },
-            expected_host: card.host().to_owned(),
-            expected_port: card.port(),
-        })
+            .map_err(|err| HttpError::Transport(format!("failed to build HTTP client: {err}")))?;
+        Ok(Self { client })
     }
 
-    async fn send_inner(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let host_matches = match request.url().host_str() {
-            Some(host) if self.expected_host.contains(':') => {
-                host.strip_prefix('[')
-                    .and_then(|inner| inner.strip_suffix(']'))
-                    == Some(self.expected_host.as_str())
+    async fn execute_once(
+        &self,
+        request: &HttpRequest,
+        progress: Option<watch::Sender<UploadProgress>>,
+    ) -> Result<HttpResponse, reqwest::Error> {
+        let mut headers = HeaderMap::with_capacity(request.headers.len());
+        for (name, value) in &request.headers {
+            if let (Ok(hname), Ok(hval)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_str(value),
+            ) {
+                headers.append(hname, hval);
             }
-            Some(host) => host == self.expected_host.as_str(),
-            None => false,
-        };
-        if request.url().scheme() != self.expected_scheme
-            || !host_matches
-            || request.url().port_or_known_default() != Some(self.expected_port)
-            || !request.url().username().is_empty()
-            || request.url().password().is_some()
-            || request.url().fragment().is_some()
-        {
-            return Err(HttpError::InvalidUrl(
-                "request URL does not match the server card".to_owned(),
-            ));
         }
+
         let mut builder = self
             .client
-            .request(request.method().into(), request.url().clone());
-        for (name, value) in request.headers() {
-            builder = builder.header(name, value);
-        }
-        if let Some(body) = request.body() {
-            builder = builder.body(body.clone());
-        }
-        let response = match builder.send().await {
-            Ok(response) => response,
-            Err(error) => return Err(self.map_transport_error(error)),
-        };
+            .request(request.method.into_reqwest(), request.url.clone())
+            .headers(headers);
 
+        if let Some(body) = &request.body {
+            if let Some(progress_tx) = progress {
+                let total = body.len() as u64;
+                progress_tx.send_replace(UploadProgress {
+                    sent_bytes: 0,
+                    total_bytes: total,
+                });
+                builder = builder
+                    .header(reqwest::header::CONTENT_LENGTH, total)
+                    .body(reqwest::Body::wrap(ProgressBody {
+                        remaining: body.clone(),
+                        sent: 0,
+                        total,
+                        progress: progress_tx,
+                    }));
+            } else {
+                // Bytes::clone is an O(1) atomic reference count increment.
+                builder = builder.body(body.clone());
+            }
+        }
+
+        let response = builder.send().await?;
         let status = response.status().as_u16();
-        let headers = response
+        let resp_headers = response
             .headers()
             .iter()
-            .map(|(name, value)| {
-                let value = value
-                    .to_str()
-                    .map_err(|error| HttpError::InvalidHeader(error.to_string()))?;
-                Ok((name.as_str().to_owned(), value.to_owned()))
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|val| (k.as_str().to_owned(), val.to_owned()))
             })
-            .collect::<Result<Vec<_>, HttpError>>()?;
-        let body = response
-            .bytes()
-            .await
-            .map_err(|error| HttpError::Transport(error.to_string()))?;
-        Ok(HttpResponse::new(status, headers, body))
-    }
-
-    /// Maps a per-handshake rustls validation failure to the public SDK error
-    /// contract without any shared mutable failure slot across concurrent calls.
-    fn map_transport_error(&self, error: reqwest::Error) -> HttpError {
-        match extract_tls_failure(&error) {
-            Some(TlsVerificationFailure::PinMismatch { expected, actual }) => {
-                HttpError::TlsPinMismatch {
-                    expected: expected.to_hex(),
-                    actual: actual.to_hex(),
-                }
-            }
-            Some(TlsVerificationFailure::InvalidCertificate) => {
-                HttpError::TlsPeerCertificateInvalid
-            }
-            None => HttpError::Transport(error.to_string()),
-        }
+            .collect();
+        let resp_body = response.bytes().await?;
+        Ok(HttpResponse {
+            status,
+            headers: resp_headers,
+            body: resp_body,
+        })
     }
 }
 
 impl HttpTransport for ReqwestTransport {
     fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, HttpError>> {
-        Box::pin(self.send_inner(request))
+        Box::pin(async move {
+            match self.execute_once(&request, None).await {
+                Ok(resp) => Ok(resp),
+                Err(err) => {
+                    if let Some(tls_err) = map_tls_error(&err) {
+                        return Err(tls_err);
+                    }
+                    // Retry once on stale pooled connection reset for safe/idempotent requests.
+                    if request.is_retryable_on_stale_connection() && is_stale_connection_error(&err)
+                    {
+                        return self
+                            .execute_once(&request, None)
+                            .await
+                            .map_err(map_reqwest_error);
+                    }
+                    Err(map_reqwest_error(err))
+                }
+            }
+        })
+    }
+
+    fn send_with_progress(
+        &self,
+        request: HttpRequest,
+        progress: Option<watch::Sender<UploadProgress>>,
+    ) -> BoxFuture<'_, Result<HttpResponse, HttpError>> {
+        Box::pin(async move {
+            self.execute_once(&request, progress)
+                .await
+                .map_err(map_reqwest_error)
+        })
     }
 }
 
-impl From<HttpMethod> for reqwest::Method {
-    fn from(method: HttpMethod) -> Self {
-        match method {
-            HttpMethod::Get => Self::GET,
-            HttpMethod::Post => Self::POST,
-            HttpMethod::Patch => Self::PATCH,
-            HttpMethod::Put => Self::PUT,
-            HttpMethod::Delete => Self::DELETE,
+fn map_tls_error(err: &(dyn StdError + 'static)) -> Option<HttpError> {
+    extract_tls_failure(err).map(|failure| match failure {
+        TlsVerificationFailure::PinMismatch { expected, actual } => {
+            HttpError::TlsPinMismatch { expected, actual }
         }
+        TlsVerificationFailure::InvalidCertificate => HttpError::TlsInvalidCertificate,
+    })
+}
+
+fn map_reqwest_error(err: reqwest::Error) -> HttpError {
+    if let Some(tls_err) = map_tls_error(&err) {
+        return tls_err;
+    }
+    HttpError::Transport(err.to_string())
+}
+
+fn is_stale_connection_error(err: &reqwest::Error) -> bool {
+    if err.is_timeout() {
+        return false;
+    }
+    let msg = err.to_string();
+    err.is_request()
+        || msg.contains("connection closed before message completed")
+        || msg.contains("connection reset")
+        || msg.contains("broken pipe")
+}
+
+struct ProgressBody {
+    remaining: Bytes,
+    sent: u64,
+    total: u64,
+    progress: watch::Sender<UploadProgress>,
+}
+
+impl HttpBody for ProgressBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if self.remaining.is_empty() {
+            return Poll::Ready(None);
+        }
+        let chunk_len = self.remaining.len().min(UPLOAD_CHUNK_SIZE);
+        let chunk = self.remaining.split_to(chunk_len);
+        self.sent += chunk.len() as u64;
+        let _ = self.progress.send(UploadProgress {
+            sent_bytes: self.sent,
+            total_bytes: self.total,
+        });
+        Poll::Ready(Some(Ok(Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.remaining.is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining.len() as u64)
     }
 }

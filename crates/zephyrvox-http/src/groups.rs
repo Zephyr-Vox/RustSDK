@@ -1,259 +1,153 @@
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use zephyrvox_types::{AccessPrincipal, Etag, Group, Snowflake, Visibility};
+use zephyrvox_wire::Page;
 
 use crate::{
-    ApiClient, ApiResponse, HttpError, HttpMethod, Page, RequestOptions,
-    client::AuthRequirement,
-    pagination::{page_path, query_path},
+    AccessEntry, ApiClient, ApiResponse, HttpError, HttpMethod, PageQuery,
+    pagination::format_query_path,
 };
-use zephyrvox_types::{Group, Snowflake};
 
-/// Group/channel ACL principal accepted by the CommunityServer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AccessPrincipal {
-    /// A user principal.
-    User(Snowflake),
-    /// A server role principal.
-    Role(String),
-}
-
-/// One group or channel ACL entry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AccessEntry {
-    /// ACL entry identifier.
-    pub id: Snowflake,
-    /// Wire principal kind, currently `user` or `role`.
-    pub principal_type: String,
-    /// User principal, when `principal_type` is `user`.
-    pub user_id: Option<Snowflake>,
-    /// Role principal, when `principal_type` is `role`.
-    pub role_key: Option<String>,
-    /// Creation time in Unix milliseconds.
-    pub created_at: i64,
-}
-
-/// Request body for creating a group.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Request payload for `POST /api/v1/groups`.
+#[derive(Debug, Clone, Serialize)]
 pub struct CreateGroupRequest {
     /// Display name.
     pub name: String,
-    /// UI ordering position.
+    /// Sort position.
     pub position: i64,
-    /// Visibility policy, normally `public` or `private`.
-    pub visibility: String,
+    /// Visibility (`public` or `private`).
+    pub visibility: Visibility,
 }
 
-/// Partial update body for a group.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+/// Request payload for `PATCH /api/v1/groups/:id`.
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct UpdateGroupRequest {
-    /// Replacement display name.
+    /// Optional updated name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Replacement UI ordering position.
+    /// Optional updated sort position.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<i64>,
-    /// Replacement visibility policy.
+    /// Optional updated visibility.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub visibility: Option<String>,
+    pub visibility: Option<Visibility>,
 }
 
-/// Typed accessor for `/groups` and group ACL endpoints.
+/// Channel groups domain API (`/api/v1/groups*`) with compile-time `If-Match` safety.
 pub struct GroupApi<'a> {
     client: &'a ApiClient,
 }
 
-impl ApiClient {
-    /// Returns the group resource accessor.
-    pub fn groups(&self) -> GroupApi<'_> {
-        GroupApi { client: self }
+impl<'a> GroupApi<'a> {
+    pub(crate) fn new(client: &'a ApiClient) -> Self {
+        Self { client }
     }
-}
 
-impl GroupApi<'_> {
-    /// Lists visible groups using the server's bounded pagination contract.
-    pub async fn list(
-        &self,
-        limit: u32,
-        offset: u32,
-    ) -> Result<ApiResponse<Page<Group>>, HttpError> {
-        let path = page_path("groups", limit, offset);
-        let request = self
-            .client
-            .empty_request(HttpMethod::Get, &path, RequestOptions::new())?;
+    /// Lists visible channel groups (`GET /api/v1/groups`).
+    pub async fn list(&self, page: PageQuery) -> Result<ApiResponse<Page<Group>>, HttpError> {
+        let mut pairs = Vec::new();
+        page.append_pairs(&mut pairs);
+        let path = format_query_path("groups", &pairs);
         self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(HttpMethod::Get, &path, None::<&()>, None, false)
             .await
     }
 
-    /// Fetches one visible group and its current response ETag.
-    pub async fn get(&self, group_id: Snowflake) -> Result<ApiResponse<Group>, HttpError> {
-        let path = format!("groups/{group_id}");
-        let request = self
-            .client
-            .empty_request(HttpMethod::Get, &path, RequestOptions::new())?;
+    /// Fetches one visible group by ID (`GET /api/v1/groups/:id`).
+    pub async fn get(&self, id: Snowflake) -> Result<ApiResponse<Group>, HttpError> {
         self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(HttpMethod::Get, &format!("groups/{id}"), None::<&()>, None, false)
             .await
     }
 
-    /// Creates a group and returns the committed state metadata.
-    pub async fn create(
-        &self,
-        input: CreateGroupRequest,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<Group>, HttpError> {
-        let mut options = options;
-        options.ensure_idempotency();
-        let request = self
-            .client
-            .json_request(HttpMethod::Post, "groups", &input, options)?;
+    /// Creates a new channel group (`POST /api/v1/groups`).
+    pub async fn create(&self, request: CreateGroupRequest) -> Result<ApiResponse<Group>, HttpError> {
         self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(HttpMethod::Post, "groups", Some(&request), None, true)
             .await
     }
 
-    /// Updates a group after the caller supplies its current ETag in options.
+    /// Updates an existing group (`PATCH /api/v1/groups/:id`), requiring its current [`Etag`].
     pub async fn update(
         &self,
-        group_id: Snowflake,
-        input: UpdateGroupRequest,
-        options: RequestOptions,
+        id: Snowflake,
+        if_match: &Etag,
+        request: UpdateGroupRequest,
     ) -> Result<ApiResponse<Group>, HttpError> {
-        options.require_if_match()?;
-        let mut options = options;
-        options.ensure_idempotency();
-        let path = format!("groups/{group_id}");
-        let request = self
-            .client
-            .json_request(HttpMethod::Patch, &path, &input, options)?;
         self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(
+                HttpMethod::Patch,
+                &format!("groups/{id}"),
+                Some(&request),
+                Some(if_match),
+                true,
+            )
             .await
     }
 
-    /// Deletes a group after the caller supplies its current ETag in options.
+    /// Deletes an empty group (`DELETE /api/v1/groups/:id`), requiring its current [`Etag`].
     pub async fn delete(
         &self,
-        group_id: Snowflake,
-        options: RequestOptions,
+        id: Snowflake,
+        if_match: &Etag,
     ) -> Result<ApiResponse<()>, HttpError> {
-        options.require_if_match()?;
-        let mut options = options;
-        options.ensure_idempotency();
-        let path = format!("groups/{group_id}");
-        let request = self
-            .client
-            .empty_request(HttpMethod::Delete, &path, options)?;
         self.client
-            .send_no_content(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_no_content_authed(
+                HttpMethod::Delete,
+                &format!("groups/{id}"),
+                None::<&()>,
+                Some(if_match),
+                true,
+            )
             .await
     }
 
-    /// Lists ACL entries for a group and returns the group's current ETag.
+    /// Lists ACL entries for a group (`GET /api/v1/groups/:id/access`).
     pub async fn list_access(
         &self,
-        group_id: Snowflake,
-        limit: u32,
-        offset: u32,
+        id: Snowflake,
+        page: PageQuery,
     ) -> Result<ApiResponse<Page<AccessEntry>>, HttpError> {
-        let path = page_path(&format!("groups/{group_id}/access"), limit, offset);
-        let request = self
-            .client
-            .empty_request(HttpMethod::Get, &path, RequestOptions::new())?;
+        let mut pairs = Vec::new();
+        page.append_pairs(&mut pairs);
+        let path = format_query_path(&format!("groups/{id}/access"), &pairs);
         self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(HttpMethod::Get, &path, None::<&()>, None, false)
             .await
     }
 
-    /// Adds or reuses a group ACL entry using the group's ETag precondition.
+    /// Grants a user or role access to a group (`POST /api/v1/groups/:id/access`).
     pub async fn add_access(
         &self,
-        group_id: Snowflake,
+        id: Snowflake,
+        if_match: &Etag,
         principal: AccessPrincipal,
-        options: RequestOptions,
     ) -> Result<ApiResponse<AccessEntry>, HttpError> {
-        options.require_if_match()?;
-        self.mutate_access(group_id, principal, options, false)
+        self.client
+            .send_json_authed(
+                HttpMethod::Post,
+                &format!("groups/{id}/access"),
+                Some(&principal),
+                Some(if_match),
+                true,
+            )
             .await
     }
 
-    /// Removes a group ACL entry using the group's ETag precondition.
+    /// Revokes one ACL entry from a group (`DELETE /api/v1/groups/:id/access/:access_id`).
     pub async fn delete_access(
         &self,
-        group_id: Snowflake,
+        id: Snowflake,
         access_id: Snowflake,
-        options: RequestOptions,
+        if_match: &Etag,
     ) -> Result<ApiResponse<()>, HttpError> {
-        options.require_if_match()?;
-        let mut options = options;
-        options.ensure_idempotency();
-        let path = format!("groups/{group_id}/access/{access_id}");
-        let request = self
-            .client
-            .empty_request(HttpMethod::Delete, &path, options)?;
         self.client
-            .send_no_content(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_no_content_authed(
+                HttpMethod::Delete,
+                &format!("groups/{id}/access/{access_id}"),
+                None::<&()>,
+                Some(if_match),
+                true,
+            )
             .await
     }
-
-    async fn mutate_access(
-        &self,
-        group_id: Snowflake,
-        principal: AccessPrincipal,
-        options: RequestOptions,
-        grant_parent: bool,
-    ) -> Result<ApiResponse<AccessEntry>, HttpError> {
-        let mut options = options;
-        options.ensure_idempotency();
-        let body = AccessRequest::from_principal(principal, grant_parent);
-        let path = format!("groups/{group_id}/access");
-        let request = self
-            .client
-            .json_request(HttpMethod::Post, &path, &body, options)?;
-        self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
-            .await
-    }
-}
-
-#[derive(Serialize)]
-pub(crate) struct AccessRequest {
-    principal_type: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    user_id: Option<Snowflake>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    role_key: Option<String>,
-    grant_parent: bool,
-}
-
-impl AccessRequest {
-    fn from_principal(principal: AccessPrincipal, grant_parent: bool) -> Self {
-        match principal {
-            AccessPrincipal::User(user_id) => Self {
-                principal_type: "user",
-                user_id: Some(user_id),
-                role_key: None,
-                grant_parent,
-            },
-            AccessPrincipal::Role(role_key) => Self {
-                principal_type: "role",
-                user_id: None,
-                role_key: Some(role_key),
-                grant_parent,
-            },
-        }
-    }
-}
-
-pub(crate) fn channel_access_request(
-    principal: AccessPrincipal,
-    grant_parent: bool,
-) -> AccessRequest {
-    AccessRequest::from_principal(principal, grant_parent)
-}
-
-pub(crate) fn access_path(resource: &str, limit: u32, offset: u32) -> String {
-    query_path(
-        resource,
-        [("limit", limit.to_string()), ("offset", offset.to_string())],
-    )
 }

@@ -1,326 +1,276 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use zephyrvox_types::{SecretString, Snowflake, TokenPair};
 
-use crate::{
-    ActivateRequest, ApiClient, AuthStatus, HttpError, LoginRequest, LoginResult, MeResult,
-    RegisterRequest, RegisterResult, RequestOptions, TokenPair, UserDetail,
-    client::AuthRequirement, response::ApiResponse,
-};
-use zephyrvox_types::User;
+use crate::{ApiClient, ApiResponse, HttpError, HttpMethod};
 
-/// Authentication and bootstrap endpoint accessor.
-///
-/// The accessor borrows an [`ApiClient`](crate::ApiClient); it is cheap to
-/// create and does not own a separate connection or credential store.
+/// Basic user profile returned by activation, registration, login, and profile updates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSummary {
+    /// User Snowflake ID.
+    pub id: Snowflake,
+    /// Login username.
+    pub username: String,
+    /// Display nickname.
+    pub nickname: String,
+    /// Optional bare avatar filename (`<avatar_base_path>/<avatar>`).
+    pub avatar: Option<String>,
+}
+
+/// Request payload for `POST /api/v1/admin/activate`.
+#[derive(Debug, Clone)]
+pub struct ActivateRequest {
+    /// One-time 16-character activation code displayed on server startup.
+    pub code: SecretString,
+    /// Owner account username.
+    pub username: String,
+    /// Owner account password.
+    pub password: SecretString,
+    /// Optional display nickname (defaults to username).
+    pub nickname: Option<String>,
+}
+
+impl ActivateRequest {
+    /// Creates an activation request with required fields.
+    pub fn new(
+        code: impl Into<SecretString>,
+        username: impl Into<String>,
+        password: impl Into<SecretString>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            username: username.into(),
+            password: password.into(),
+            nickname: None,
+        }
+    }
+
+    /// Sets an optional display nickname.
+    pub fn with_nickname(mut self, nickname: impl Into<String>) -> Self {
+        self.nickname = Some(nickname.into());
+        self
+    }
+}
+
+/// Request payload for `POST /api/v1/auth/register`.
+#[derive(Debug, Clone)]
+pub struct RegisterRequest {
+    /// Desired username.
+    pub username: String,
+    /// Account password.
+    pub password: SecretString,
+    /// Optional display nickname.
+    pub nickname: Option<String>,
+    /// Optional invite code (required when `registration_mode == InviteOnly`).
+    pub invite: Option<SecretString>,
+}
+
+impl RegisterRequest {
+    /// Creates a registration request with required credentials.
+    pub fn new(username: impl Into<String>, password: impl Into<SecretString>) -> Self {
+        Self {
+            username: username.into(),
+            password: password.into(),
+            nickname: None,
+            invite: None,
+        }
+    }
+
+    /// Sets an optional display nickname.
+    pub fn with_nickname(mut self, nickname: impl Into<String>) -> Self {
+        self.nickname = Some(nickname.into());
+        self
+    }
+
+    /// Attaches an invite code.
+    pub fn with_invite(mut self, invite: impl Into<SecretString>) -> Self {
+        self.invite = Some(invite.into());
+        self
+    }
+}
+
+/// Request payload for `POST /api/v1/auth/login`.
+#[derive(Debug, Clone)]
+pub struct LoginRequest {
+    /// Account username.
+    pub username: String,
+    /// Account password.
+    pub password: SecretString,
+    /// Stable per-device identifier (used for multi-device session & voice authority).
+    pub device_id: String,
+}
+
+impl LoginRequest {
+    /// Creates a login request.
+    pub fn new(
+        username: impl Into<String>,
+        password: impl Into<SecretString>,
+        device_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            username: username.into(),
+            password: password.into(),
+            device_id: device_id.into(),
+        }
+    }
+}
+
+/// Result returned by a successful login (`POST /api/v1/auth/login`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginResult {
+    /// Issued access/refresh token pair (also installed into the client's [`crate::CredentialStore`]).
+    pub tokens: TokenPair,
+    /// Authenticated user profile.
+    pub user: UserSummary,
+}
+
+/// Authentication domain API (`/api/v1/auth/*` and `/api/v1/admin/activate`).
 pub struct AuthApi<'a> {
     client: &'a ApiClient,
 }
 
 impl<'a> AuthApi<'a> {
-    pub(crate) const fn new(client: &'a ApiClient) -> Self {
+    pub(crate) fn new(client: &'a ApiClient) -> Self {
         Self { client }
     }
 
-    /// Fetches unauthenticated registration/bootstrap status.
-    ///
-    /// The result tells a host whether to show first-owner activation and which
-    /// registration mode the server currently accepts.
-    pub async fn status(&self) -> Result<AuthStatus, HttpError> {
-        let request = self.client.empty_request(
-            crate::HttpMethod::Get,
-            "auth/status",
-            RequestOptions::new(),
-        )?;
-        Ok(self
-            .client
-            .send_json(request, AuthRequirement::None)
-            .await?
-            .data)
-    }
-
-    /// Logs in and atomically persists the returned token pair.
-    ///
-    /// The pair becomes active only after the configured credential store
-    /// accepts it.  The returned [`LoginResult`] keeps the same redacted token
-    /// pair that was installed in the client.
-    pub async fn login(&self, input: LoginRequest) -> Result<LoginResult, HttpError> {
-        let request = self.client.json_request(
-            crate::HttpMethod::Post,
-            "auth/login",
-            &input,
-            RequestOptions::new(),
-        )?;
-        let response: ApiResponse<LoginWireResponse> = self
-            .client
-            .send_json(request, AuthRequirement::None)
-            .await?;
-        let tokens = TokenPair::from_expires_in(
-            response.data.access_token,
-            response.data.refresh_token,
-            response.data.expires_in,
-        )?;
-        self.client.set_tokens(tokens.clone()).await?;
-        Ok(LoginResult {
-            tokens,
-            user: response.data.user.into_user(),
-        })
-    }
-
-    /// Registers an account without issuing tokens.
-    ///
-    /// When `input.invite` is `None`, the invite carried by the server card is
-    /// copied into this one request.  The server still validates the invite;
-    /// the card does not bypass registration policy.
-    pub async fn register(&self, input: RegisterRequest) -> Result<RegisterResult, HttpError> {
-        self.register_with_options(input, RequestOptions::mutation())
-            .await
-    }
-
-    /// Registers an account with a caller-selected retry identity.
-    ///
-    /// A missing invite is filled from the server card just as it is for
-    /// [`Self::register`].
-    ///
-    /// The same [`RequestOptions`] value should be reused when the caller
-    /// retries after an unknown network outcome.  Reusing the key with a
-    /// different request body is rejected by the server.  Use
-    /// [`Self::register_response_with_options`] when the state headers from
-    /// the successful mutation are needed.
-    pub async fn register_with_options(
+    /// Redeems the server's activation code and creates the initial owner (`POST /api/v1/admin/activate`).
+    pub async fn activate(
         &self,
-        input: RegisterRequest,
-        options: RequestOptions,
-    ) -> Result<RegisterResult, HttpError> {
-        Ok(self
-            .register_response_with_options(input, options)
-            .await?
-            .data)
-    }
-
-    /// Registers an account and preserves the server's state headers.
-    pub async fn register_response(
-        &self,
-        input: RegisterRequest,
-    ) -> Result<ApiResponse<RegisterResult>, HttpError> {
-        self.register_response_with_options(input, RequestOptions::mutation())
-            .await
-    }
-
-    /// Registers an account with a caller-selected retry identity and
-    /// preserves the server's state headers.
-    ///
-    /// The server may return a command ID, state cursor, stream epoch, GEID,
-    /// or a sync-required marker because registration changes visible state.
-    /// This method retains that metadata in [`ApiResponse::headers`].
-    pub async fn register_response_with_options(
-        &self,
-        mut input: RegisterRequest,
-        mut options: RequestOptions,
-    ) -> Result<ApiResponse<RegisterResult>, HttpError> {
-        if input.invite.is_none() {
-            input.invite = self.client.server_card().invite().map(str::to_owned);
+        request: ActivateRequest,
+    ) -> Result<ApiResponse<UserSummary>, HttpError> {
+        #[derive(Serialize)]
+        struct Wire<'r> {
+            code: &'r str,
+            username: &'r str,
+            password: &'r str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            nickname: Option<&'r str>,
         }
-        options.ensure_idempotency();
-        let request =
-            self.client
-                .json_request(crate::HttpMethod::Post, "auth/register", &input, options)?;
-        let response: ApiResponse<UserEnvelope> = self
+        let body = Wire {
+            code: request.code.as_str(),
+            username: &request.username,
+            password: request.password.as_str(),
+            nickname: request.nickname.as_deref(),
+        };
+        self.client
+            .send_json_public(HttpMethod::Post, "admin/activate", Some(&body), true)
+            .await
+    }
+
+    /// Registers a new account (`POST /api/v1/auth/register`).
+    pub async fn register(
+        &self,
+        request: RegisterRequest,
+    ) -> Result<ApiResponse<UserSummary>, HttpError> {
+        #[derive(Serialize)]
+        struct Wire<'r> {
+            username: &'r str,
+            password: &'r str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            nickname: Option<&'r str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            invite: Option<&'r str>,
+        }
+        let body = Wire {
+            username: &request.username,
+            password: request.password.as_str(),
+            nickname: request.nickname.as_deref(),
+            invite: request.invite.as_ref().map(SecretString::as_str),
+        };
+        self.client
+            .send_json_public(HttpMethod::Post, "auth/register", Some(&body), true)
+            .await
+    }
+
+    /// Authenticates and installs the issued [`TokenPair`] into the client's store (`POST /api/v1/auth/login`).
+    pub async fn login(&self, request: LoginRequest) -> Result<ApiResponse<LoginResult>, HttpError> {
+        #[derive(Serialize)]
+        struct WireReq<'r> {
+            username: &'r str,
+            password: &'r str,
+            device_id: &'r str,
+        }
+        #[derive(Deserialize)]
+        struct WireResp {
+            access_token: String,
+            refresh_token: String,
+            access_expires_in_ms: i64,
+            access_expires_at: i64,
+            server_time: i64,
+            user: UserSummary,
+        }
+
+        let body = WireReq {
+            username: &request.username,
+            password: request.password.as_str(),
+            device_id: &request.device_id,
+        };
+        let resp: ApiResponse<WireResp> = self
             .client
-            .send_json(request, AuthRequirement::None)
+            .send_json_public(HttpMethod::Post, "auth/login", Some(&body), false)
             .await?;
+        let tokens = TokenPair::from_wire(
+            resp.data.access_token,
+            resp.data.refresh_token,
+            resp.data.access_expires_in_ms,
+            resp.data.access_expires_at,
+            resp.data.server_time,
+        )
+        .map_err(|err| HttpError::InvalidResponse(err.to_string()))?;
+
+        self.client.install_tokens(tokens.clone()).await?;
         Ok(ApiResponse {
-            data: RegisterResult {
-                user: response.data.user.into_user(),
+            data: LoginResult {
+                tokens,
+                user: resp.data.user,
             },
-            status: response.status,
-            headers: response.headers,
+            meta: resp.meta,
         })
     }
 
-    /// Activates the first-owner account without issuing tokens.
-    ///
-    /// The caller must log in separately after a successful activation.  Use
-    /// [`Self::activate_response_with_options`] when the state headers from
-    /// activation are needed.
-    pub async fn activate(&self, input: ActivateRequest) -> Result<User, HttpError> {
-        self.activate_with_options(input, RequestOptions::mutation())
-            .await
-    }
-
-    /// Activates the first-owner account with a caller-selected retry identity.
-    ///
-    /// The same [`RequestOptions`] value should be reused when the caller
-    /// retries after an unknown network outcome.  Reusing the key with a
-    /// different activation request is rejected by the server.  Use
-    /// [`Self::activate_response_with_options`] when the state headers from
-    /// the successful mutation are needed.
-    pub async fn activate_with_options(
-        &self,
-        input: ActivateRequest,
-        options: RequestOptions,
-    ) -> Result<User, HttpError> {
-        Ok(self
-            .activate_response_with_options(input, options)
-            .await?
-            .data)
-    }
-
-    /// Activates the first-owner account and preserves the server's state
-    /// headers.
-    pub async fn activate_response(
-        &self,
-        input: ActivateRequest,
-    ) -> Result<ApiResponse<User>, HttpError> {
-        self.activate_response_with_options(input, RequestOptions::mutation())
-            .await
-    }
-
-    /// Activates the first-owner account with a caller-selected retry identity
-    /// and preserves the server's state headers.
-    ///
-    /// Activation may return a command ID and state checkpoint headers even
-    /// though it does not issue authentication tokens.
-    pub async fn activate_response_with_options(
-        &self,
-        input: ActivateRequest,
-        mut options: RequestOptions,
-    ) -> Result<ApiResponse<User>, HttpError> {
-        options.ensure_idempotency();
-        let request =
-            self.client
-                .json_request(crate::HttpMethod::Post, "admin/activate", &input, options)?;
-        let response: ApiResponse<UserEnvelope> = self
-            .client
-            .send_json(request, AuthRequirement::None)
-            .await?;
-        Ok(ApiResponse {
-            data: response.data.user.into_user(),
-            status: response.status,
-            headers: response.headers,
-        })
-    }
-
-    /// Performs one refresh singleflight and returns the rotated pair.
-    ///
-    /// Concurrent callers wait for the same refresh request.  A rejected
-    /// refresh clears local credentials and returns [`HttpError::AuthExpired`]
-    /// to all waiters.  If clearing the injected store fails, that storage
-    /// error is shared with the waiters instead.
+    /// Rotates the active refresh token via the detached single-flight refresh engine.
     pub async fn refresh(&self) -> Result<TokenPair, HttpError> {
-        self.client.refresh_access().await
+        let (pair, _) = self.client.refresh_access(None).await?;
+        Ok(pair)
     }
 
-    /// Revokes the refresh token and clears local credentials after `204`.
-    ///
-    /// Logout is intentionally sent without an access-token header because the
-    /// server authenticates this endpoint with the refresh token in the body.
+    /// Logs out the current session (`POST /api/v1/auth/logout`) and safely clears local
+    /// credentials via CAS even if the network is unreachable or the session already expired.
     pub async fn logout(&self) -> Result<(), HttpError> {
-        self.logout_with_options(RequestOptions::mutation()).await
-    }
-
-    /// Revokes the refresh token with a caller-selected retry identity.
-    pub async fn logout_with_options(&self, mut options: RequestOptions) -> Result<(), HttpError> {
-        options.ensure_idempotency();
-        let Some(tokens) = self.client.load_credentials().await? else {
+        let snapshot = match self.client.current_access_token().await {
+            Ok((_, generation)) => {
+                let pair = self.client.current_token_pair().await?;
+                pair.map(|p| (p.refresh_token().clone(), generation))
+            }
+            Err(HttpError::AuthRequired) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let Some((refresh_token, generation)) = snapshot else {
             return Ok(());
         };
-        let input = LogoutRequest {
-            refresh_token: tokens.refresh_token().as_str().to_owned(),
+
+        #[derive(Serialize)]
+        struct Wire<'r> {
+            refresh_token: &'r str,
+        }
+        let body = Wire {
+            refresh_token: refresh_token.as_str(),
         };
-        let request =
-            self.client
-                .json_request(crate::HttpMethod::Post, "auth/logout", &input, options)?;
-        self.client
-            .send_no_content(request, AuthRequirement::None)
-            .await?;
-        self.client.clear_tokens().await
-    }
-
-    /// Fetches the current profile and effective permissions.
-    ///
-    /// The returned permissions are the server's effective, deduplicated
-    /// permission projection and are not cached by this accessor.
-    pub async fn me(&self) -> Result<MeResult, HttpError> {
-        let request =
-            self.client
-                .empty_request(crate::HttpMethod::Get, "auth/me", RequestOptions::new())?;
-        let response: ApiResponse<MeWireResponse> = self
+        let result: Result<ApiResponse<serde_json::Value>, HttpError> = self
             .client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
-            .await?;
-        let MeWireResponse {
-            id,
-            username,
-            nickname,
-            avatar,
-            permissions,
-        } = response.data;
-        Ok(MeResult {
-            user: User {
-                id,
-                username,
-                nickname,
-                avatar: avatar.filter(|avatar| !avatar.is_empty()),
-            },
-            permissions,
-        })
-    }
+            .send_json_public(HttpMethod::Post, "auth/logout", Some(&body), false)
+            .await;
 
-    /// Lists detailed users for callers with the server's user-read permission.
-    pub async fn list_users(&self, limit: u32, offset: u32) -> Result<Vec<UserDetail>, HttpError> {
-        let path = format!("users?limit={limit}&offset={offset}");
-        let request =
-            self.client
-                .empty_request(crate::HttpMethod::Get, &path, RequestOptions::new())?;
-        let response: ApiResponse<Vec<UserDetail>> = self
-            .client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
-            .await?;
-        Ok(response.data)
-    }
-}
+        // Always CAS-clear the snapshotted generation so offline logout never leaves
+        // stale tokens behind, while never clobbering a concurrent fresh login.
+        self.client.clear_tokens_if_generation(generation).await;
 
-#[derive(Deserialize)]
-struct LoginWireResponse {
-    access_token: String,
-    refresh_token: String,
-    expires_in: i64,
-    user: WireUser,
-}
-
-#[derive(Deserialize)]
-struct UserEnvelope {
-    user: WireUser,
-}
-
-#[derive(serde::Serialize)]
-struct LogoutRequest {
-    refresh_token: String,
-}
-
-#[derive(Deserialize)]
-struct MeWireResponse {
-    id: zephyrvox_types::Snowflake,
-    username: String,
-    nickname: String,
-    avatar: Option<String>,
-    permissions: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct WireUser {
-    id: zephyrvox_types::Snowflake,
-    username: String,
-    nickname: String,
-    avatar: Option<String>,
-}
-
-impl WireUser {
-    fn into_user(self) -> User {
-        User {
-            id: self.id,
-            username: self.username,
-            nickname: self.nickname,
-            avatar: self.avatar.filter(|avatar| !avatar.is_empty()),
+        match result {
+            Ok(_) => Ok(()),
+            // Best-effort offline / already-expired logout is considered clean.
+            Err(HttpError::Api { status: 204 | 401, .. }) => Ok(()),
+            Err(HttpError::InvalidResponse(_)) => Ok(()),
+            Err(err) => Err(err),
         }
     }
 }

@@ -1,64 +1,50 @@
-//! Tokio-first HTTP control-plane implementation for CommunityServer.
+//! Protocol v1 HTTP REST client for ZephyrVox CommunityServer.
 //!
-//! [`ApiClient`] is the main entry point.  It keeps the server-card transport
-//! decision fixed, exposes typed domain accessors, and coordinates credential
-//! loading and refresh-token rotation across concurrent requests.  The lower
-//! level [`HttpTransport`] and [`HttpRequest`] types are public so hosts can
-//! supply deterministic fakes or an instrumented adapter without coupling the
-//! endpoint modules to a concrete HTTP runtime.
+//! Features:
+//! - Shared TLS SPKI pin verification via [`zephyrvox_wire::tls`]
+//! - Detached, uncancellable single-flight token refresh with fixed per-round
+//!   `Idempotency-Key` (leveraging server's 30s refresh grace window)
+//! - Compile-time `If-Match` / `parent_etag` enforcement on guarded mutations
+//! - Automatic CSPRNG `Idempotency-Key` generation with optional scoped override
+//! - Streaming multipart avatar upload with real-time [`UploadProgress`]
+//! - Unified [`zephyrvox_wire::Page`] pagination across all list endpoints
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
 mod admin;
 mod auth;
-mod auth_types;
 mod channels;
 mod client;
 mod credentials;
-mod discovery;
 mod errors;
-mod future;
 mod groups;
 mod moderation;
 mod pagination;
 mod rbac;
-mod request;
-mod response;
-mod tls_pin;
 mod transport;
 mod users;
 
-pub use admin::{
-    AdminApi, AdminMetrics, CreateInviteRequest, CreateInviteResponse, Invite, LoadHardLimits,
-    LoadInputMetrics, LoadMetrics, LoadSoftLimits, QueueMetrics, RelayMetrics, UdpMetrics,
-};
-pub use auth::AuthApi;
-pub use auth_types::{
-    ActivateRequest, AuthStatus, LoginRequest, LoginResult, MeResult, RegisterRequest,
-    RegisterResult, UserDetail,
-};
+pub use admin::{AdminApi, AdminMetrics, CreateInviteRequest, Invite, InviteCreated};
+pub use auth::{ActivateRequest, AuthApi, LoginRequest, LoginResult, RegisterRequest, UserSummary};
 pub use channels::{
-    ChannelApi, CreateChannelRequest, UpdateChannelRequest, VoiceJoinRequest, VoiceJoinResponse,
-    VoiceLeaveRequest, VoiceNegotiation,
+    AccessEntry, ChannelAccessEntry, ChannelAccessGrant, ChannelApi, CreateChannelRequest,
+    ListChannelsQuery, UpdateChannelRequest,
 };
-pub use client::ApiClient;
-pub use credentials::{
-    AccessToken, CredentialStore, MemoryCredentialStore, RefreshToken, TokenPair,
-};
-pub use errors::{CredentialStoreError, HttpError};
-pub use future::BoxFuture;
-pub use groups::{AccessEntry, AccessPrincipal, CreateGroupRequest, GroupApi, UpdateGroupRequest};
-pub use moderation::{CreateMuteRequest, ModerationApi, ModerationScope, Mute, UpdateMuteRequest};
-pub use pagination::Page;
+pub use client::{ApiClient, ApiResponse, generate_idempotency_key};
+pub use credentials::{BoxFuture, CredentialStore, CredentialStoreError, MemoryCredentialStore};
+pub use errors::HttpError;
+pub use groups::{CreateGroupRequest, GroupApi, UpdateGroupRequest};
+pub use moderation::{CreateMuteRequest, ListMutesQuery, ModerationApi, Mute, UpdateMuteRequest};
+pub use pagination::PageQuery;
 pub use rbac::{
-    CreateBindingRequest, CreateRoleRequest, OwnerTransferResponse, PermissionConfig, RbacApi,
-    RbacScope, RoleBinding, RoleRecord, UpdatePermissionConfigRequest, UpdateRoleRequest,
+    CreateBindingRequest, CreateRoleRequest, ListBindingsQuery, OwnerTransfer, PermissionConfig,
+    RbacApi, RoleBinding, UpdateRoleRequest,
 };
-pub use request::{HttpMethod, HttpRequest, HttpResponse, RequestOptions};
-pub use response::{ApiResponse, ResponseHeaders};
-pub use transport::{HttpTransport, ReqwestTransport};
+pub use transport::{
+    HttpMethod, HttpRequest, HttpResponse, HttpTransport, ReqwestTransport, UploadProgress,
+};
 pub use users::{
-    AvatarData, AvatarUploadResponse, ChangePasswordRequest, ResetPasswordRequest,
-    UpdateUserRequest, UserApi,
+    AvatarBytes, AvatarUpload, ChangePasswordRequest, MeResult, ResetPasswordRequest,
+    UpdateProfileRequest, UpdateUserRequest, UserApi, UserDetail,
 };

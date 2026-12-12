@@ -1,363 +1,375 @@
-use std::{
-    fmt,
-    time::{SystemTime, UNIX_EPOCH},
-};
-
-use bytes::Bytes;
-use serde::Serialize;
+use bytes::{BufMut, Bytes, BytesMut};
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+use zephyrvox_types::{Permission, RoleKey, SecretString, Snowflake};
+use zephyrvox_wire::{HEADER_IDEMPOTENCY_KEY, Page};
 
 use crate::{
-    ApiClient, ApiResponse, HttpError, HttpMethod, HttpRequest, RequestOptions, UserDetail,
-    client::AuthRequirement, pagination::page_path, response::decode_json,
+    ApiClient, ApiResponse, HttpError, HttpMethod, HttpRequest, PageQuery, UploadProgress,
+    UserSummary,
+    client::{decode_api_response, decode_error_response, parse_response_meta},
+    pagination::format_query_path,
 };
-use zephyrvox_types::{Snowflake, User};
 
-/// Partial profile update for the current user or an administrator-managed user.
-#[derive(Clone, Serialize, Default)]
+/// Authenticated self profile returned by `GET /api/v1/me`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeResult {
+    /// Base user profile.
+    #[serde(flatten)]
+    pub user: UserSummary,
+    /// Server-level effective permissions.
+    #[serde(default)]
+    pub permissions: Vec<Permission>,
+}
+
+/// Detailed administrative user record returned by `GET /api/v1/users` and `GET /api/v1/users/:id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserDetail {
+    /// Base user profile.
+    #[serde(flatten)]
+    pub user: UserSummary,
+    /// Server-scoped role keys bound to the user.
+    #[serde(default)]
+    pub roles: Vec<RoleKey>,
+    /// Whether the account is currently banned.
+    pub banned: bool,
+    /// Last login Unix millisecond timestamp, if any.
+    pub last_login_at: Option<i64>,
+    /// Account creation Unix millisecond timestamp.
+    pub created_at: i64,
+}
+
+/// Request payload for `PATCH /api/v1/me`.
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateProfileRequest {
+    /// New display nickname.
+    pub nickname: String,
+}
+
+/// Request payload for `POST /api/v1/me/password`.
+#[derive(Debug, Clone)]
+pub struct ChangePasswordRequest {
+    /// Current account password.
+    pub current_password: SecretString,
+    /// Replacement password.
+    pub new_password: SecretString,
+}
+
+impl ChangePasswordRequest {
+    /// Creates a self password-change request.
+    pub fn new(
+        current_password: impl Into<SecretString>,
+        new_password: impl Into<SecretString>,
+    ) -> Self {
+        Self {
+            current_password: current_password.into(),
+            new_password: new_password.into(),
+        }
+    }
+}
+
+/// Request payload for `PATCH /api/v1/users/:id`.
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct UpdateUserRequest {
-    /// Replacement nickname. `None` leaves the nickname unchanged.
+    /// Optional updated nickname.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nickname: Option<String>,
 }
 
-impl fmt::Debug for UpdateUserRequest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("UpdateUserRequest")
-            .field("nickname", &self.nickname)
-            .finish()
-    }
-}
-
-/// Password replacement request for an administrator-managed user.
-#[derive(Clone, Serialize)]
+/// Request payload for `POST /api/v1/users/:id/password`.
+#[derive(Debug, Clone)]
 pub struct ResetPasswordRequest {
-    /// New account password.
-    pub password: String,
+    /// Replacement password set by an administrator.
+    pub new_password: SecretString,
 }
 
-impl fmt::Debug for ResetPasswordRequest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ResetPasswordRequest")
-            .field("password", &"<redacted>")
-            .finish()
+impl ResetPasswordRequest {
+    /// Creates an administrative password reset request.
+    pub fn new(new_password: impl Into<SecretString>) -> Self {
+        Self {
+            new_password: new_password.into(),
+        }
     }
 }
 
-/// Current-user password change request.
-#[derive(Clone, Serialize)]
-pub struct ChangePasswordRequest {
-    /// Current account password.
-    pub old_password: String,
-    /// Replacement account password.
-    pub new_password: String,
-}
-
-impl fmt::Debug for ChangePasswordRequest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ChangePasswordRequest")
-            .field("old_password", &"<redacted>")
-            .field("new_password", &"<redacted>")
-            .finish()
-    }
-}
-
-/// Response returned after an avatar upload.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
-pub struct AvatarUploadResponse {
-    /// Stored avatar object name, without the public `/avatar/` prefix.
+/// Response returned by `POST /api/v1/me/avatar`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvatarUpload {
+    /// Bare uploaded avatar object filename (`<avatar_base_path>/<avatar>`).
     pub avatar: String,
 }
 
-/// Raw avatar object bytes fetched from the public `GET /avatar/:file` route.
+/// Raw avatar image payload downloaded from `<avatar_base_path>/<file>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AvatarData {
-    /// Encoded image bytes returned by the server.
+pub struct AvatarBytes {
+    /// MIME content type returned by the server (typically `image/jpeg`).
+    pub content_type: String,
+    /// Encoded image bytes.
     pub bytes: Bytes,
-    /// Content-Type header returned by the server, if present.
-    pub content_type: Option<String>,
 }
 
-/// Typed accessor for user administration and self-service profile endpoints.
+/// User self-service and administrative API (`/api/v1/me*`, `/api/v1/users*`).
 pub struct UserApi<'a> {
     client: &'a ApiClient,
 }
 
-impl ApiClient {
-    /// Returns the user and profile resource accessor.
-    pub fn users(&self) -> UserApi<'_> {
-        UserApi { client: self }
+impl<'a> UserApi<'a> {
+    pub(crate) fn new(client: &'a ApiClient) -> Self {
+        Self { client }
     }
-}
 
-impl UserApi<'_> {
-    /// Lists detailed users using the server's bounded pagination contract.
-    pub async fn list(
-        &self,
-        limit: u32,
-        offset: u32,
-    ) -> Result<ApiResponse<Vec<UserDetail>>, HttpError> {
-        let path = page_path("users", limit, offset);
-        let request = self
-            .client
-            .empty_request(HttpMethod::Get, &path, RequestOptions::new())?;
+    /// Fetches the authenticated user's profile and server permissions (`GET /api/v1/me`).
+    pub async fn me(&self) -> Result<ApiResponse<MeResult>, HttpError> {
         self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(HttpMethod::Get, "me", None::<&()>, None, false)
             .await
     }
 
-    /// Fetches one detailed user record.
-    pub async fn get(&self, user_id: Snowflake) -> Result<ApiResponse<UserDetail>, HttpError> {
-        let path = format!("users/{user_id}");
-        let request = self
-            .client
-            .empty_request(HttpMethod::Get, &path, RequestOptions::new())?;
+    /// Updates the authenticated user's display nickname (`PATCH /api/v1/me`).
+    pub async fn update_me(
+        &self,
+        request: UpdateProfileRequest,
+    ) -> Result<ApiResponse<UserSummary>, HttpError> {
         self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(HttpMethod::Patch, "me", Some(&request), None, true)
             .await
     }
 
-    /// Updates an administrator-managed user's nickname.
-    pub async fn update(
-        &self,
-        user_id: Snowflake,
-        input: UpdateUserRequest,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<User>, HttpError> {
-        let mut options = options;
-        options.ensure_idempotency();
-        let path = format!("users/{user_id}");
-        let request = self
-            .client
-            .json_request(HttpMethod::Patch, &path, &input, options)?;
-        self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
-            .await
-    }
-
-    /// Resets an administrator-managed user's password.
-    pub async fn reset_password(
-        &self,
-        user_id: Snowflake,
-        input: ResetPasswordRequest,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<()>, HttpError> {
-        let mut options = options;
-        options.ensure_idempotency();
-        let path = format!("users/{user_id}/password");
-        let request = self
-            .client
-            .json_request(HttpMethod::Post, &path, &input, options)?;
-        self.client
-            .send_no_content(request, AuthRequirement::AccessToken { retry_once: true })
-            .await
-    }
-
-    /// Invalidates a user's sessions and active control connections.
-    pub async fn kick(
-        &self,
-        user_id: Snowflake,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<()>, HttpError> {
-        self.no_body_action(user_id, "kick", options).await
-    }
-
-    /// Bans a user and invalidates the user's active sessions.
-    pub async fn ban(
-        &self,
-        user_id: Snowflake,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<()>, HttpError> {
-        self.no_body_action(user_id, "ban", options).await
-    }
-
-    /// Removes a user's ban.
-    pub async fn unban(
-        &self,
-        user_id: Snowflake,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<()>, HttpError> {
-        self.no_body_action(user_id, "unban", options).await
-    }
-
-    /// Permanently deletes a user account.
-    pub async fn delete(
-        &self,
-        user_id: Snowflake,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<()>, HttpError> {
-        let mut options = options;
-        options.ensure_idempotency();
-        let path = format!("users/{user_id}");
-        let request = self
-            .client
-            .empty_request(HttpMethod::Delete, &path, options)?;
-        self.client
-            .send_no_content(request, AuthRequirement::AccessToken { retry_once: true })
-            .await
-    }
-
-    /// Updates the current user's nickname.
-    pub async fn update_profile(
-        &self,
-        input: UpdateUserRequest,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<User>, HttpError> {
-        let mut options = options;
-        options.ensure_idempotency();
-        let request = self
-            .client
-            .json_request(HttpMethod::Patch, "me", &input, options)?;
-        self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
-            .await
-    }
-
-    /// Changes the current user's password.
+    /// Changes the authenticated user's password (`POST /api/v1/me/password`).
+    ///
+    /// On success the server revokes all active sessions, so local tokens are cleared.
     pub async fn change_password(
         &self,
-        input: ChangePasswordRequest,
-        options: RequestOptions,
+        request: ChangePasswordRequest,
     ) -> Result<ApiResponse<()>, HttpError> {
-        let mut options = options;
-        options.ensure_idempotency();
-        let request = self
+        #[derive(Serialize)]
+        struct Wire<'r> {
+            old_password: &'r str,
+            new_password: &'r str,
+        }
+        let body = Wire {
+            old_password: request.current_password.as_str(),
+            new_password: request.new_password.as_str(),
+        };
+        let resp = self
             .client
-            .json_request(HttpMethod::Post, "me/password", &input, options)?;
-        self.client
-            .send_no_content(request, AuthRequirement::AccessToken { retry_once: true })
-            .await
+            .send_no_content_authed(HttpMethod::Post, "me/password", Some(&body), None, true)
+            .await?;
+        let _ = self.client.clear_tokens().await;
+        Ok(resp)
     }
 
-    /// Uploads an avatar as the server's required `file` multipart field.
+    /// Uploads a new avatar image (`POST /api/v1/me/avatar`) with optional chunked upload progress.
     pub async fn upload_avatar(
         &self,
         filename: &str,
         content_type: &str,
-        bytes: Bytes,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<AvatarUploadResponse>, HttpError> {
-        let boundary = multipart_boundary();
-        let body = multipart_body(&boundary, filename, content_type, bytes);
-        let mut options = options;
-        options.ensure_idempotency();
-        let mut request = self
-            .client
-            .empty_request(HttpMethod::Post, "me/avatar", options)?;
-        request.set_header(
-            "content-type",
-            &format!("multipart/form-data; boundary={boundary}"),
-        )?;
-        request.set_body(body);
-        self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
-            .await
-    }
-
-    /// Deletes the current user's avatar.
-    pub async fn delete_avatar(
-        &self,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<()>, HttpError> {
-        let mut options = options;
-        options.ensure_idempotency();
-        let request = self
-            .client
-            .empty_request(HttpMethod::Delete, "me/avatar", options)?;
-        self.client
-            .send_no_content(request, AuthRequirement::AccessToken { retry_once: true })
-            .await
-    }
-
-    /// Downloads a public avatar from `GET /avatar/:file` using the pinned
-    /// server-card transport.
-    ///
-    /// `file` must be a single object filename (without `/avatar/` or path
-    /// separators). Non-2xx responses are decoded through the server's standard
-    /// error envelope when present.
-    pub async fn get_avatar(&self, file: &str) -> Result<AvatarData, HttpError> {
-        if file.is_empty()
-            || file == "."
-            || file == ".."
-            || file.contains('/')
-            || file.contains('\\')
-            || file.chars().any(char::is_control)
-        {
-            return Err(HttpError::InvalidUrl(
-                "avatar object name must be a single valid path segment".to_owned(),
+        data: Bytes,
+        progress: Option<watch::Sender<UploadProgress>>,
+    ) -> Result<ApiResponse<AvatarUpload>, HttpError> {
+        if filename.is_empty() || filename.contains('"') || filename.contains(['\r', '\n']) {
+            return Err(HttpError::InvalidRequest("invalid avatar filename".to_owned()));
+        }
+        if content_type.is_empty() || content_type.contains(['\r', '\n']) {
+            return Err(HttpError::InvalidRequest(
+                "invalid avatar content_type".to_owned(),
             ));
         }
-        let path = format!("avatar/{file}");
-        let url = self.client.root_endpoint(&path)?;
-        let request = HttpRequest::new(HttpMethod::Get, url);
-        let endpoint = request.url().path().to_owned();
-        let response = self.client.send_raw(request, AuthRequirement::None).await?;
-        let status = response.status();
-        if (200..300).contains(&status) {
-            let content_type = response.header("content-type").map(str::to_owned);
-            return Ok(AvatarData {
-                bytes: response.body().clone(),
-                content_type,
-            });
-        }
-        match decode_json::<serde_json::Value>(response, &endpoint) {
-            Ok(_) => Err(HttpError::HttpStatus { status, endpoint }),
-            Err(HttpError::Json(_)) => Err(HttpError::HttpStatus { status, endpoint }),
-            Err(error) => Err(error),
-        }
+
+        let boundary = format!("----ZephyrVoxBoundary{}", crate::generate_idempotency_key());
+        let mut body = BytesMut::with_capacity(data.len() + 256);
+        body.put_slice(format!("--{boundary}\r\n").as_bytes());
+        body.put_slice(
+            format!("Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n")
+                .as_bytes(),
+        );
+        body.put_slice(format!("Content-Type: {content_type}\r\n\r\n").as_bytes());
+        body.put_slice(&data);
+        body.put_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let url = self.client.resolve_url("me/avatar")?;
+        let headers = vec![
+            (
+                "Content-Type".to_owned(),
+                format!("multipart/form-data; boundary={boundary}"),
+            ),
+            (
+                HEADER_IDEMPOTENCY_KEY.to_owned(),
+                self.client.mutation_idempotency_key(),
+            ),
+        ];
+        let resp = self
+            .client
+            .send_authed_raw(
+                HttpMethod::Post,
+                url,
+                headers,
+                Some(body.freeze()),
+                progress,
+            )
+            .await?;
+        decode_api_response(resp)
     }
 
-    async fn no_body_action(
-        &self,
-        user_id: Snowflake,
-        action: &str,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<()>, HttpError> {
-        let mut options = options;
-        options.ensure_idempotency();
-        let path = format!("users/{user_id}/{action}");
-        let request = self
-            .client
-            .empty_request(HttpMethod::Post, &path, options)?;
+    /// Deletes the authenticated user's avatar (`DELETE /api/v1/me/avatar`).
+    pub async fn delete_avatar(&self) -> Result<ApiResponse<()>, HttpError> {
         self.client
-            .send_no_content(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_no_content_authed(HttpMethod::Delete, "me/avatar", None::<&()>, None, true)
             .await
     }
-}
 
-fn multipart_boundary() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("zephyrvox-{nanos:x}")
-}
+    /// Downloads a public avatar object from `<avatar_base_path>/<filename>`.
+    pub async fn fetch_avatar(
+        &self,
+        avatar_base_path: &str,
+        filename: &str,
+    ) -> Result<AvatarBytes, HttpError> {
+        if filename.is_empty() || filename.contains('/') || filename.contains("..") {
+            return Err(HttpError::InvalidRequest(
+                "avatar filename must be a bare object name".to_owned(),
+            ));
+        }
+        let base = avatar_base_path.trim_end_matches('/');
+        let path = format!("{base}/{filename}");
+        let url = self.client.resolve_url(&path)?;
+        let resp = self
+            .client
+            .send_raw_public(HttpRequest {
+                method: HttpMethod::Get,
+                url,
+                headers: Vec::new(),
+                body: None,
+            })
+            .await?;
+        if !(200..300).contains(&resp.status) {
+            let meta = parse_response_meta(&resp);
+            return Err(decode_error_response(resp.status, &resp.body, meta));
+        }
+        let content_type = resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| "application/octet-stream".to_owned());
+        Ok(AvatarBytes {
+            content_type,
+            bytes: resp.body,
+        })
+    }
 
-fn multipart_body(boundary: &str, filename: &str, content_type: &str, bytes: Bytes) -> Bytes {
-    let safe_filename = header_value(filename, "upload.bin");
-    let safe_content_type = header_value(content_type, "application/octet-stream");
-    let mut body = Vec::with_capacity(bytes.len() + 256);
-    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
-    body.extend_from_slice(
-        format!("Content-Disposition: form-data; name=\"file\"; filename=\"{safe_filename}\"\r\n")
-            .as_bytes(),
-    );
-    body.extend_from_slice(format!("Content-Type: {safe_content_type}\r\n\r\n").as_bytes());
-    body.extend_from_slice(&bytes);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    Bytes::from(body)
-}
+    /// Lists user accounts with unified pagination (`GET /api/v1/users`).
+    pub async fn list(&self, page: PageQuery) -> Result<ApiResponse<Page<UserDetail>>, HttpError> {
+        let mut pairs = Vec::new();
+        page.append_pairs(&mut pairs);
+        let path = format_query_path("users", &pairs);
+        self.client
+            .send_json_authed(HttpMethod::Get, &path, None::<&()>, None, false)
+            .await
+    }
 
-fn header_value(value: &str, fallback: &str) -> String {
-    let filtered: String = value
-        .chars()
-        .filter(|character| !character.is_ascii_control() && *character != '"')
-        .collect();
-    if filtered.is_empty() {
-        fallback.to_owned()
-    } else {
-        filtered
+    /// Fetches one user account's administrative details (`GET /api/v1/users/:id`).
+    pub async fn get(&self, user_id: Snowflake) -> Result<ApiResponse<UserDetail>, HttpError> {
+        self.client
+            .send_json_authed(
+                HttpMethod::Get,
+                &format!("users/{user_id}"),
+                None::<&()>,
+                None,
+                false,
+            )
+            .await
+    }
+
+    /// Administratively updates another user's profile (`PATCH /api/v1/users/:id`).
+    pub async fn update(
+        &self,
+        user_id: Snowflake,
+        request: UpdateUserRequest,
+    ) -> Result<ApiResponse<UserSummary>, HttpError> {
+        self.client
+            .send_json_authed(
+                HttpMethod::Patch,
+                &format!("users/{user_id}"),
+                Some(&request),
+                None,
+                true,
+            )
+            .await
+    }
+
+    /// Administratively resets another user's password (`POST /api/v1/users/:id/password`).
+    pub async fn reset_password(
+        &self,
+        user_id: Snowflake,
+        request: ResetPasswordRequest,
+    ) -> Result<ApiResponse<()>, HttpError> {
+        #[derive(Serialize)]
+        struct Wire<'r> {
+            password: &'r str,
+        }
+        let body = Wire {
+            password: request.new_password.as_str(),
+        };
+        self.client
+            .send_no_content_authed(
+                HttpMethod::Post,
+                &format!("users/{user_id}/password"),
+                Some(&body),
+                None,
+                true,
+            )
+            .await
+    }
+
+    /// Kicks a user, terminating their active sessions and voice (`POST /api/v1/users/:id/kick`).
+    pub async fn kick(&self, user_id: Snowflake) -> Result<ApiResponse<()>, HttpError> {
+        self.client
+            .send_no_content_authed(
+                HttpMethod::Post,
+                &format!("users/{user_id}/kick"),
+                None::<&()>,
+                None,
+                true,
+            )
+            .await
+    }
+
+    /// Bans a user (`POST /api/v1/users/:id/ban`).
+    pub async fn ban(&self, user_id: Snowflake) -> Result<ApiResponse<()>, HttpError> {
+        self.client
+            .send_no_content_authed(
+                HttpMethod::Post,
+                &format!("users/{user_id}/ban"),
+                None::<&()>,
+                None,
+                true,
+            )
+            .await
+    }
+
+    /// Unbans a user (`POST /api/v1/users/:id/unban`).
+    pub async fn unban(&self, user_id: Snowflake) -> Result<ApiResponse<()>, HttpError> {
+        self.client
+            .send_no_content_authed(
+                HttpMethod::Post,
+                &format!("users/{user_id}/unban"),
+                None::<&()>,
+                None,
+                true,
+            )
+            .await
+    }
+
+    /// Permanently deletes a user account (`DELETE /api/v1/users/:id`).
+    pub async fn delete(&self, user_id: Snowflake) -> Result<ApiResponse<()>, HttpError> {
+        self.client
+            .send_no_content_authed(
+                HttpMethod::Delete,
+                &format!("users/{user_id}"),
+                None::<&()>,
+                None,
+                true,
+            )
+            .await
     }
 }

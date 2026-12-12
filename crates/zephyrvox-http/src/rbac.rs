@@ -1,374 +1,290 @@
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
+use zephyrvox_types::{EntityVersion, Etag, Permission, Role, RoleKey, Scope, Snowflake};
+use zephyrvox_wire::Page;
 
-use crate::pagination::query_path;
 use crate::{
-    ApiClient, ApiResponse, HttpError, HttpMethod, RequestOptions, client::AuthRequirement,
+    ApiClient, ApiResponse, HttpError, HttpMethod, PageQuery, pagination::format_query_path,
 };
-use zephyrvox_types::Snowflake;
 
-/// Serializes a Snowflake as the JSON number required by the RBAC wire API.
-fn serialize_snowflake_number<S>(value: &Snowflake, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    serializer.serialize_u64(value.get())
-}
-
-/// Serializes an optional RBAC scope identifier as a JSON number when present.
-fn serialize_optional_snowflake_number<S>(
-    value: &Option<Snowflake>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    match value {
-        Some(value) => serializer.serialize_some(&value.get()),
-        None => serializer.serialize_none(),
-    }
-}
-
-/// Server, group, or channel scope used by RBAC endpoints.
+/// Role binding associating one user with a role at a specific [`Scope`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RbacScope {
-    /// Scope kind: `server`, `group`, or `channel`.
-    #[serde(rename = "type")]
-    pub kind: String,
-    /// Group or channel identifier; omitted for server scope.
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_optional_snowflake_number"
-    )]
-    pub id: Option<Snowflake>,
-}
-
-/// Role record returned by the RBAC control plane.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct RoleRecord {
-    /// Immutable role key.
-    pub key: String,
-    /// Editable display name.
-    pub display_name: String,
-    /// Role ordering rank.
-    pub rank: i64,
-    /// Whether the role is built in.
-    pub builtin: bool,
-    /// Whether the role key or policy is immutable.
-    pub immutable: bool,
-    /// Creation time in Unix milliseconds.
+pub struct RoleBinding {
+    /// Binding Snowflake ID.
+    pub id: Snowflake,
+    /// Bound user ID.
+    pub user_id: Snowflake,
+    /// Role key.
+    pub role_key: RoleKey,
+    /// Scope where the role applies.
+    pub scope: Scope,
+    /// Creation timestamp in Unix milliseconds.
     pub created_at: i64,
-    /// Last update time in Unix milliseconds.
-    pub updated_at: i64,
-    /// Persisted row version.
-    pub version: i64,
 }
 
-/// Request body for creating a role.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Effective and optional local permission configuration at one [`Scope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionConfig {
+    /// Queried scope.
+    pub scope: Scope,
+    /// Local override map if configured at this exact scope.
+    pub local: Option<BTreeMap<RoleKey, Vec<Permission>>>,
+    /// Local config version if configured at this exact scope.
+    pub local_version: Option<EntityVersion>,
+    /// Scope from which effective permissions were inherited.
+    pub source: Scope,
+    /// Version of the source config.
+    pub source_version: EntityVersion,
+    /// Effective permissions granted to each role at `scope`.
+    pub effective: BTreeMap<RoleKey, Vec<Permission>>,
+    /// Strong entity tag for `If-Match`.
+    pub etag: Etag,
+}
+
+/// Result returned by `POST /api/v1/owner/transfer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerTransfer {
+    /// Former server owner user ID.
+    pub previous_owner_id: Snowflake,
+    /// New server owner user ID.
+    pub new_owner_id: Snowflake,
+}
+
+/// Request payload for `POST /api/v1/rbac/roles`.
+#[derive(Debug, Clone, Serialize)]
 pub struct CreateRoleRequest {
-    /// Immutable role key.
-    pub key: String,
+    /// Unique role key.
+    pub key: RoleKey,
     /// Display name.
     pub display_name: String,
-    /// Role ordering rank.
+    /// Hierarchy rank.
     pub rank: i64,
 }
 
-/// Partial update body for a role.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+/// Request payload for `PATCH /api/v1/rbac/roles/:key`.
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct UpdateRoleRequest {
-    /// Replacement display name.
+    /// Optional updated display name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    /// Replacement rank.
+    /// Optional updated rank.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rank: Option<i64>,
 }
 
-/// Role binding returned by the RBAC control plane.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct RoleBinding {
-    /// Binding identifier.
-    pub id: Snowflake,
-    /// Bound user identifier.
-    pub user_id: Snowflake,
-    /// Role key.
-    pub role_key: String,
-    /// Binding scope.
-    pub scope: RbacScope,
-    /// Creation time in Unix milliseconds.
-    pub created_at: i64,
+/// Query filter for `GET /api/v1/rbac/bindings`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ListBindingsQuery {
+    /// Optional user filter.
+    pub user_id: Option<Snowflake>,
+    /// Optional scope filter.
+    pub scope: Option<Scope>,
+    /// Pagination options.
+    pub page: PageQuery,
 }
 
-/// Request body for creating a role binding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Request payload for `POST /api/v1/rbac/bindings`.
+#[derive(Debug, Clone, Serialize)]
 pub struct CreateBindingRequest {
-    /// User identifier.
-    #[serde(serialize_with = "serialize_snowflake_number")]
+    /// Target user ID.
     pub user_id: Snowflake,
-    /// Role key.
-    pub role_key: String,
-    /// Binding scope.
-    pub scope: RbacScope,
+    /// Role key to bind.
+    pub role_key: RoleKey,
+    /// Scope of the binding.
+    pub scope: Scope,
 }
 
-/// Permission configuration returned by the RBAC control plane.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct PermissionConfig {
-    /// Requested scope.
-    pub scope: RbacScope,
-    /// Local override, or `None` when the scope inherits.
-    pub local: Option<BTreeMap<String, Vec<String>>>,
-    /// Local configuration version when an override exists.
-    pub local_version: Option<i64>,
-    /// Nearest source scope supplying inherited values.
-    pub source: RbacScope,
-    /// Source configuration version.
-    pub source_version: i64,
-    /// Effective permission configuration.
-    pub effective: BTreeMap<String, Vec<String>>,
-}
-
-/// Request body for replacing a permission configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct UpdatePermissionConfigRequest {
-    /// Scope being configured.
-    pub scope: RbacScope,
-    /// Local permission map.
-    pub config: BTreeMap<String, Vec<String>>,
-}
-
-/// Result of an owner transfer.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct OwnerTransferResponse {
-    /// Previous owner identifier.
-    pub previous_owner_id: Snowflake,
-    /// New owner identifier.
-    pub new_owner_id: Snowflake,
-}
-
-/// Typed accessor for the RBAC control plane.
+/// RBAC control-plane and ownership transfer API (`/api/v1/rbac/*`, `/api/v1/owner/transfer`).
 pub struct RbacApi<'a> {
     client: &'a ApiClient,
 }
 
-impl ApiClient {
-    /// Returns the RBAC resource accessor.
-    pub fn rbac(&self) -> RbacApi<'_> {
-        RbacApi { client: self }
+impl<'a> RbacApi<'a> {
+    pub(crate) fn new(client: &'a ApiClient) -> Self {
+        Self { client }
     }
-}
 
-impl RbacApi<'_> {
-    /// Lists all server roles.
-    pub async fn list_roles(&self) -> Result<ApiResponse<Vec<RoleRecord>>, HttpError> {
-        let request =
-            self.client
-                .empty_request(HttpMethod::Get, "rbac/roles", RequestOptions::new())?;
+    /// Lists role definitions with unified pagination (`GET /api/v1/rbac/roles`).
+    pub async fn list_roles(&self, page: PageQuery) -> Result<ApiResponse<Page<Role>>, HttpError> {
+        let mut pairs = Vec::new();
+        page.append_pairs(&mut pairs);
+        let path = format_query_path("rbac/roles", &pairs);
         self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(HttpMethod::Get, &path, None::<&()>, None, false)
             .await
     }
 
-    /// Creates a role.
+    /// Creates a custom role (`POST /api/v1/rbac/roles`).
     pub async fn create_role(
         &self,
-        input: CreateRoleRequest,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<RoleRecord>, HttpError> {
-        let mut options = options;
-        options.ensure_idempotency();
-        let request = self
-            .client
-            .json_request(HttpMethod::Post, "rbac/roles", &input, options)?;
+        request: CreateRoleRequest,
+    ) -> Result<ApiResponse<Role>, HttpError> {
         self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(HttpMethod::Post, "rbac/roles", Some(&request), None, true)
             .await
     }
 
-    /// Updates a role.
+    /// Updates a custom role (`PATCH /api/v1/rbac/roles/:key`), requiring its current [`Etag`].
     pub async fn update_role(
         &self,
-        key: &str,
-        input: UpdateRoleRequest,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<RoleRecord>, HttpError> {
-        let mut options = options;
-        options.ensure_idempotency();
-        let path = role_path(key)?;
-        let request = self
-            .client
-            .json_request(HttpMethod::Patch, &path, &input, options)?;
+        key: &RoleKey,
+        if_match: &Etag,
+        request: UpdateRoleRequest,
+    ) -> Result<ApiResponse<Role>, HttpError> {
         self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(
+                HttpMethod::Patch,
+                &format!("rbac/roles/{key}"),
+                Some(&request),
+                Some(if_match),
+                true,
+            )
             .await
     }
 
-    /// Deletes a role.
+    /// Deletes an unreferenced custom role (`DELETE /api/v1/rbac/roles/:key`), requiring its current [`Etag`].
     pub async fn delete_role(
         &self,
-        key: &str,
-        options: RequestOptions,
+        key: &RoleKey,
+        if_match: &Etag,
     ) -> Result<ApiResponse<()>, HttpError> {
-        let mut options = options;
-        options.ensure_idempotency();
-        let path = role_path(key)?;
-        let request = self
-            .client
-            .empty_request(HttpMethod::Delete, &path, options)?;
         self.client
-            .send_no_content(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_no_content_authed(
+                HttpMethod::Delete,
+                &format!("rbac/roles/{key}"),
+                None::<&()>,
+                Some(if_match),
+                true,
+            )
             .await
     }
 
-    /// Lists role bindings visible to the caller.
+    /// Lists role bindings with unified pagination (`GET /api/v1/rbac/bindings`).
     pub async fn list_bindings(
         &self,
-        limit: u32,
-        offset: u32,
-    ) -> Result<ApiResponse<Vec<RoleBinding>>, HttpError> {
-        let path = query_path(
-            "rbac/bindings",
-            [("limit", limit.to_string()), ("offset", offset.to_string())],
-        );
-        let request = self
-            .client
-            .empty_request(HttpMethod::Get, &path, RequestOptions::new())?;
+        query: ListBindingsQuery,
+    ) -> Result<ApiResponse<Page<RoleBinding>>, HttpError> {
+        let mut pairs = Vec::new();
+        if let Some(user_id) = query.user_id {
+            pairs.push(("user_id", user_id.to_string()));
+        }
+        if let Some(scope) = query.scope {
+            pairs.push(("scope_type", scope.scope_type().to_owned()));
+            if let Some(id) = scope.id() {
+                pairs.push(("scope_id", id.to_string()));
+            }
+        }
+        query.page.append_pairs(&mut pairs);
+        let path = format_query_path("rbac/bindings", &pairs);
         self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(HttpMethod::Get, &path, None::<&()>, None, false)
             .await
     }
 
-    /// Creates or reuses a role binding.
+    /// Creates a role binding (`POST /api/v1/rbac/bindings`).
     pub async fn create_binding(
         &self,
-        input: CreateBindingRequest,
-        options: RequestOptions,
+        request: CreateBindingRequest,
     ) -> Result<ApiResponse<RoleBinding>, HttpError> {
-        let mut options = options;
-        options.ensure_idempotency();
-        let request =
-            self.client
-                .json_request(HttpMethod::Post, "rbac/bindings", &input, options)?;
         self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(HttpMethod::Post, "rbac/bindings", Some(&request), None, true)
             .await
     }
 
-    /// Deletes a role binding.
-    pub async fn delete_binding(
+    /// Deletes a role binding (`DELETE /api/v1/rbac/bindings/:id`).
+    pub async fn delete_binding(&self, id: Snowflake) -> Result<ApiResponse<()>, HttpError> {
+        self.client
+            .send_no_content_authed(
+                HttpMethod::Delete,
+                &format!("rbac/bindings/{id}"),
+                None::<&()>,
+                None,
+                true,
+            )
+            .await
+    }
+
+    /// Reads the effective and local permission config at `scope` (`GET /api/v1/rbac/config`).
+    pub async fn get_config(
         &self,
-        binding_id: Snowflake,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<()>, HttpError> {
-        let mut options = options;
-        options.ensure_idempotency();
-        let path = format!("rbac/bindings/{binding_id}");
-        let request = self
-            .client
-            .empty_request(HttpMethod::Delete, &path, options)?;
+        scope: Scope,
+    ) -> Result<ApiResponse<PermissionConfig>, HttpError> {
+        let mut pairs = vec![("scope_type", scope.scope_type().to_owned())];
+        if let Some(id) = scope.id() {
+            pairs.push(("scope_id", id.to_string()));
+        }
+        let path = format_query_path("rbac/config", &pairs);
         self.client
-            .send_no_content(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(HttpMethod::Get, &path, None::<&()>, None, false)
             .await
     }
 
-    /// Transfers ownership to another user.
+    /// Replaces the local permission config at `scope` (`PUT /api/v1/rbac/config`), requiring `if_match`.
+    pub async fn update_config(
+        &self,
+        scope: Scope,
+        if_match: &Etag,
+        config: BTreeMap<RoleKey, Vec<Permission>>,
+    ) -> Result<ApiResponse<PermissionConfig>, HttpError> {
+        #[derive(Serialize)]
+        struct Wire<'r> {
+            scope: Scope,
+            config: &'r BTreeMap<RoleKey, Vec<Permission>>,
+        }
+        let body = Wire {
+            scope,
+            config: &config,
+        };
+        self.client
+            .send_json_authed(
+                HttpMethod::Put,
+                "rbac/config",
+                Some(&body),
+                Some(if_match),
+                true,
+            )
+            .await
+    }
+
+    /// Resets the permission config at `scope` to inherited/default grants (`POST /api/v1/rbac/config/reset`).
+    pub async fn reset_config(
+        &self,
+        scope: Scope,
+        if_match: &Etag,
+    ) -> Result<ApiResponse<PermissionConfig>, HttpError> {
+        #[derive(Serialize)]
+        struct Wire {
+            scope: Scope,
+        }
+        self.client
+            .send_json_authed(
+                HttpMethod::Post,
+                "rbac/config/reset",
+                Some(&Wire { scope }),
+                Some(if_match),
+                true,
+            )
+            .await
+    }
+
+    /// Transfers server ownership to `target_user_id` (`POST /api/v1/owner/transfer`).
     pub async fn transfer_owner(
         &self,
         target_user_id: Snowflake,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<OwnerTransferResponse>, HttpError> {
-        let mut options = options;
-        options.ensure_idempotency();
-        let input = OwnerTransferRequest { target_user_id };
-        let request =
-            self.client
-                .json_request(HttpMethod::Post, "owner/transfer", &input, options)?;
+    ) -> Result<ApiResponse<OwnerTransfer>, HttpError> {
+        #[derive(Serialize)]
+        struct Wire {
+            target_user_id: Snowflake,
+        }
         self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
+            .send_json_authed(
+                HttpMethod::Post,
+                "owner/transfer",
+                Some(&Wire { target_user_id }),
+                None,
+                true,
+            )
             .await
     }
-
-    /// Fetches effective permission configuration and its ETag.
-    pub async fn get_config(
-        &self,
-        scope: RbacScope,
-    ) -> Result<ApiResponse<PermissionConfig>, HttpError> {
-        let path = scope_query("rbac/config", &scope);
-        let request = self
-            .client
-            .empty_request(HttpMethod::Get, &path, RequestOptions::new())?;
-        self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
-            .await
-    }
-
-    /// Replaces permission configuration after an ETag precondition check.
-    pub async fn update_config(
-        &self,
-        input: UpdatePermissionConfigRequest,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<PermissionConfig>, HttpError> {
-        options.require_if_match()?;
-        let mut options = options;
-        options.ensure_idempotency();
-        let request = self
-            .client
-            .json_request(HttpMethod::Put, "rbac/config", &input, options)?;
-        self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
-            .await
-    }
-
-    /// Resets a scope to inherited permission configuration.
-    pub async fn reset_config(
-        &self,
-        scope: RbacScope,
-        options: RequestOptions,
-    ) -> Result<ApiResponse<PermissionConfig>, HttpError> {
-        options.require_if_match()?;
-        let mut options = options;
-        options.ensure_idempotency();
-        let input = ResetPermissionConfigRequest { scope };
-        let request =
-            self.client
-                .json_request(HttpMethod::Post, "rbac/config/reset", &input, options)?;
-        self.client
-            .send_json(request, AuthRequirement::AccessToken { retry_once: true })
-            .await
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct OwnerTransferRequest {
-    #[serde(serialize_with = "serialize_snowflake_number")]
-    target_user_id: Snowflake,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-struct ResetPermissionConfigRequest {
-    scope: RbacScope,
-}
-
-fn scope_query(resource: &str, scope: &RbacScope) -> String {
-    let mut parameters = vec![("scope_type", scope.kind.clone())];
-    if let Some(id) = scope.id {
-        parameters.push(("scope_id", id.to_string()));
-    }
-    query_path(resource, parameters)
-}
-
-/// Validates and constructs a role path segment using the server's key grammar.
-fn role_path(key: &str) -> Result<String, HttpError> {
-    let valid = (1..=64).contains(&key.len())
-        && key.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && key.bytes().skip(1).all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_.-".contains(&byte)
-        });
-    if !valid {
-        return Err(HttpError::Wire("invalid role key".to_owned()));
-    }
-    Ok(format!("rbac/roles/{key}"))
 }
