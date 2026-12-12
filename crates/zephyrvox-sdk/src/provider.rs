@@ -1,77 +1,79 @@
-//! Adapter from the HTTP client to the realtime snapshot-provider boundary.
-
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use zephyrvox_http::{ApiClient, HttpError};
-use zephyrvox_realtime::{AccessToken, BoxFuture, RealtimeError, SnapshotProvider};
-use zephyrvox_types::StateSnapshot;
+use zephyrvox_realtime::{BoxFuture, RealtimeError, RealtimeProvider};
+use zephyrvox_types::{AccessToken, Metadata, StateSnapshot};
 
-/// Supplies authenticated snapshots and access tokens from one shared HTTP
-/// client.
-pub(crate) struct HttpSnapshotProvider {
+/// Internal bridge connecting `zephyrvox-http`'s [`ApiClient`] to `zephyrvox-realtime`'s [`RealtimeProvider`].
+pub(crate) struct HttpRealtimeProvider {
     api: ApiClient,
+    metadata: Arc<RwLock<Option<Arc<Metadata>>>>,
 }
 
-impl HttpSnapshotProvider {
-    /// Creates a provider that shares credential and refresh state with `api`.
-    pub(crate) fn new(api: ApiClient) -> Self {
-        Self { api }
+impl HttpRealtimeProvider {
+    pub(crate) fn new(api: ApiClient, metadata: Arc<RwLock<Option<Arc<Metadata>>>>) -> Self {
+        Self { api, metadata }
     }
 }
 
-impl SnapshotProvider for HttpSnapshotProvider {
-    fn snapshot(&self) -> BoxFuture<'static, Result<StateSnapshot, RealtimeError>> {
-        let api = self.api.clone();
-        Box::pin(async move { api.snapshot().await.map_err(map_http_error) })
-    }
-
-    fn access_token(&self) -> BoxFuture<'static, Result<AccessToken, RealtimeError>> {
-        let api = self.api.clone();
+impl RealtimeProvider for HttpRealtimeProvider {
+    fn access_token(&self) -> BoxFuture<'_, Result<(AccessToken, u64), RealtimeError>> {
         Box::pin(async move {
-            let tokens = api.load_credentials().await.map_err(map_http_error)?;
-            let tokens = tokens.ok_or(RealtimeError::AuthenticationRequired)?;
-            AccessToken::new(tokens.access_token().as_str()).map_err(|_| {
-                RealtimeError::Provider(
-                    "credential store returned an invalid access token".to_owned(),
-                )
-            })
+            self.api
+                .current_access_token()
+                .await
+                .map_err(map_http_to_realtime)
         })
     }
 
-    fn refresh_access_token(&self) -> BoxFuture<'static, Result<AccessToken, RealtimeError>> {
-        let api = self.api.clone();
+    fn refresh_access(
+        &self,
+        failed_generation: u64,
+    ) -> BoxFuture<'_, Result<(AccessToken, u64), RealtimeError>> {
         Box::pin(async move {
-            let tokens = api.auth().refresh().await.map_err(map_http_error)?;
-            AccessToken::new(tokens.access_token().as_str()).map_err(|_| {
-                RealtimeError::Provider(
-                    "token refresh returned an invalid access token".to_owned(),
-                )
-            })
+            let (pair, new_gen) = self
+                .api
+                .refresh_access(Some(failed_generation))
+                .await
+                .map_err(map_http_to_realtime)?;
+            Ok((pair.access_token().clone(), new_gen))
+        })
+    }
+
+    fn fetch_snapshot(&self) -> BoxFuture<'_, Result<StateSnapshot, RealtimeError>> {
+        Box::pin(async move {
+            let resp = self.api.snapshot().await.map_err(map_http_to_realtime)?;
+            Ok(resp.data)
+        })
+    }
+
+    fn on_epoch_changed(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Ok(resp) = self.api.metadata().await {
+                *self.metadata.write().expect("metadata lock poisoned") = Some(Arc::new(resp.data));
+            }
         })
     }
 }
 
-/// Maps HTTP lifecycle failures without exposing secret material to realtime.
-fn map_http_error(error: HttpError) -> RealtimeError {
-    match &error {
-        HttpError::AuthenticationRequired => RealtimeError::AuthenticationRequired,
-        HttpError::AuthExpired => RealtimeError::AuthenticationExpired,
-        HttpError::Closed => RealtimeError::Closed,
-        HttpError::TlsPinMismatch { expected, actual } => RealtimeError::TlsPinMismatch {
-            expected: expected.clone(),
-            actual: actual.clone(),
-        },
-        HttpError::TlsPeerCertificateInvalid | HttpError::TlsPeerCertificateUnavailable => {
-            RealtimeError::TlsCertificateInvalid
+fn map_http_to_realtime(err: HttpError) -> RealtimeError {
+    match err {
+        HttpError::AuthRequired => RealtimeError::AuthRequired,
+        HttpError::AuthExpired(code) => RealtimeError::AuthExpired(code),
+        HttpError::TlsPinMismatch { expected, actual } => {
+            RealtimeError::TlsPinMismatch { expected, actual }
         }
-        HttpError::ProtocolVersionMismatch { expected, actual } => RealtimeError::Provider(
-            format!("protocol version mismatch: expected {expected}, got {actual}"),
-        ),
-        _ => RealtimeError::Provider(error.to_string()),
+        HttpError::TlsInvalidCertificate => RealtimeError::TlsInvalidCertificate,
+        HttpError::Api {
+            status,
+            error,
+            meta,
+        } => RealtimeError::UpgradeRejected {
+            status,
+            code: Some(error.code),
+            retry_after: error.retry_after.or(meta.retry_after),
+            message: error.message,
+        },
+        other => RealtimeError::Transport(other.to_string()),
     }
-}
-
-/// Returns an object-safe provider handle for a shared API client.
-pub(crate) fn provider(api: ApiClient) -> Arc<dyn SnapshotProvider> {
-    Arc::new(HttpSnapshotProvider::new(api))
 }

@@ -16,6 +16,6 @@ zephyrvox-voice = { path = "../zephyrvox-voice" }
 zephyrvox-wire = { path = "../zephyrvox-wire" }
 
 [dev-dependencies]
-base64.workspace = true
 serde_json.workspace = true
 url.workspace = true
+zephyrvox-voice = { path = "../zephyrvox-voice", features = ["test-helpers"] }
