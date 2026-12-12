@@ -1,108 +1,82 @@
-use std::{fmt, str::FromStr};
+use std::time::Duration;
 
-use thiserror::Error;
+use zephyrvox_types::{CommandId, Cursor, Etag, Geid, StreamEpoch};
 
-/// Bearer access-token header.
-pub const AUTHORIZATION: &str = "Authorization";
-/// Mutation idempotency key header.
-pub const IDEMPOTENCY_KEY: &str = "Idempotency-Key";
-/// Resource ETag precondition header.
-pub const IF_MATCH: &str = "If-Match";
-/// Resource ETag response header.
-pub const ETAG: &str = "ETag";
-/// Parent resource ETag precondition header.
-pub const PARENT_IF_MATCH: &str = "X-Zephyr-Parent-If-Match";
-/// Parent resource ETag response header.
-pub const PARENT_ETAG: &str = "X-Zephyr-Parent-ETag";
-/// Active WebSocket control connection identifier.
-pub const CONTROL_CONNECTION: &str = "X-Zephyr-Control-Connection";
-/// Server command identifier returned by a committed mutation.
-pub const COMMAND_ID: &str = "X-Zephyr-Command-ID";
-/// Authenticated state cursor returned by a committed mutation.
-pub const STATE_CURSOR: &str = "X-Zephyr-State-Cursor";
-/// State stream epoch returned by a committed mutation.
-pub const STREAM_EPOCH: &str = "X-Zephyr-Stream-Epoch";
-/// Highest committed state GEID returned by a mutation.
-pub const GEID: &str = "X-Zephyr-Geid";
-/// Indicates that the client must obtain a replacement snapshot.
-pub const SYNC_REQUIRED: &str = "X-Zephyr-Sync-Required";
+/// Client-generated idempotency key header for state-mutating HTTP requests and refresh.
+pub const HEADER_IDEMPOTENCY_KEY: &str = "Idempotency-Key";
+/// Server-assigned sequenced command ID header.
+pub const HEADER_COMMAND_ID: &str = "X-Zephyr-Command-ID";
+/// Server-issued state cursor header after a sequenced mutation.
+pub const HEADER_STATE_CURSOR: &str = "X-Zephyr-State-Cursor";
+/// Server-issued stream epoch header after a sequenced mutation.
+pub const HEADER_STATE_EPOCH: &str = "X-Zephyr-State-Epoch";
+/// Server-issued GEID header after a sequenced mutation.
+pub const HEADER_STATE_GEID: &str = "X-Zephyr-State-GEID";
+/// Marker header indicating a durable replay crossed a server restart epoch.
+pub const HEADER_SYNC_REQUIRED: &str = "X-Zephyr-Sync-Required";
+/// Standard HTTP strong entity tag header.
+pub const HEADER_ETAG: &str = "ETag";
+/// Standard HTTP optimistic concurrency precondition header.
+pub const HEADER_IF_MATCH: &str = "If-Match";
+/// Standard HTTP retry delay header returned on 429 and 503 responses.
+pub const HEADER_RETRY_AFTER: &str = "Retry-After";
 
-/// The shortest idempotency key accepted by the HTTP mutation contract.
-pub const MIN_IDEMPOTENCY_KEY_LENGTH: usize = 16;
+/// Parsed Protocol v1 metadata headers extracted from one HTTP response.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResponseMeta {
+    /// Strong entity tag returned in `ETag`.
+    pub etag: Option<Etag>,
+    /// Sequenced command ID returned in `X-Zephyr-Command-ID`.
+    pub command_id: Option<CommandId>,
+    /// Updated state cursor returned in `X-Zephyr-State-Cursor`.
+    pub state_cursor: Option<Cursor>,
+    /// Updated stream epoch returned in `X-Zephyr-State-Epoch`.
+    pub state_epoch: Option<StreamEpoch>,
+    /// Updated GEID returned in `X-Zephyr-State-GEID`.
+    pub state_geid: Option<Geid>,
+    /// Whether `X-Zephyr-Sync-Required: true` was set on a cross-epoch replay.
+    pub sync_required: bool,
+    /// Optional retry delay from `Retry-After`.
+    pub retry_after: Option<Duration>,
+}
 
-/// The longest idempotency key accepted by the HTTP mutation contract.
-pub const MAX_IDEMPOTENCY_KEY_LENGTH: usize = 64;
-
-/// A validated HTTP idempotency key.
-///
-/// The key is deliberately kept as caller-provided text: the server uses it
-/// as the stable identity for retrying one logical mutation, while the SDK
-/// only enforces the wire grammar.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct IdempotencyKey(String);
-
-impl IdempotencyKey {
-    /// Creates an idempotency key with the server's length and character rules.
-    pub fn new(value: impl Into<String>) -> Result<Self, HeaderError> {
-        let value = value.into();
-        if !(MIN_IDEMPOTENCY_KEY_LENGTH..=MAX_IDEMPOTENCY_KEY_LENGTH).contains(&value.len()) {
-            return Err(HeaderError::InvalidIdempotencyKeyLength {
-                min: MIN_IDEMPOTENCY_KEY_LENGTH,
-                max: MAX_IDEMPOTENCY_KEY_LENGTH,
-                actual: value.len(),
-            });
-        }
-        for (index, character) in value.bytes().enumerate() {
-            if !matches!(character, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-') {
-                return Err(HeaderError::InvalidIdempotencyKeyCharacter { index });
+impl ResponseMeta {
+    /// Extracts typed Protocol v1 headers from an iterator of `(name, value)` pairs.
+    pub fn from_headers<'a, I>(headers: I) -> Self
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        let mut meta = Self::default();
+        for (name, value) in headers {
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            if name.eq_ignore_ascii_case(HEADER_ETAG) {
+                meta.etag = Etag::new(value).ok();
+            } else if name.eq_ignore_ascii_case(HEADER_COMMAND_ID) {
+                meta.command_id = value.parse().ok();
+            } else if name.eq_ignore_ascii_case(HEADER_STATE_CURSOR) {
+                meta.state_cursor = Cursor::new(value).ok();
+            } else if name.eq_ignore_ascii_case(HEADER_STATE_EPOCH) {
+                meta.state_epoch = StreamEpoch::parse_hex(value).ok();
+            } else if name.eq_ignore_ascii_case(HEADER_STATE_GEID) {
+                meta.state_geid = value.parse().ok();
+            } else if name.eq_ignore_ascii_case(HEADER_SYNC_REQUIRED) {
+                meta.sync_required = value.eq_ignore_ascii_case("true");
+            } else if name.eq_ignore_ascii_case(HEADER_RETRY_AFTER) {
+                meta.retry_after = parse_retry_after(value);
             }
         }
-        Ok(Self(value))
-    }
-
-    /// Returns the exact header value.
-    pub fn as_str(&self) -> &str {
-        &self.0
+        meta
     }
 }
 
-impl AsRef<str> for IdempotencyKey {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for IdempotencyKey {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl FromStr for IdempotencyKey {
-    type Err = HeaderError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::new(value)
-    }
-}
-
-/// Errors raised while validating HTTP header values with a fixed wire grammar.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-pub enum HeaderError {
-    /// An idempotency key was outside the inclusive length range.
-    #[error("idempotency key must contain {min}..={max} characters, got {actual}")]
-    InvalidIdempotencyKeyLength {
-        /// The minimum accepted character count.
-        min: usize,
-        /// The maximum accepted character count.
-        max: usize,
-        /// The supplied UTF-8 byte count.
-        actual: usize,
-    },
-    /// An idempotency key contained a character outside `[A-Za-z0-9_-]`.
-    #[error("idempotency key contains an invalid character at index {index}")]
-    InvalidIdempotencyKeyCharacter {
-        /// The zero-based byte index of the invalid character.
-        index: usize,
-    },
+/// Parses an integer-seconds `Retry-After` header value into a [`Duration`].
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    value
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
 }

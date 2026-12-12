@@ -5,22 +5,25 @@ use std::{
     str::FromStr,
 };
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
-use url::{Url, form_urlencoded::Serializer};
+use url::{Url, form_urlencoded::Serializer as QuerySerializer};
+use zephyrvox_types::ControlConnectionId;
 
-use crate::PROTOCOL_VERSION;
+use crate::{API_PREFIX, PROTOCOL_VERSION};
 
 /// The two server-card transport schemes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TransportScheme {
-    /// Plain HTTP and WebSocket transport.
+    /// Plain HTTP and WebSocket (`zephyrvox://`).
     Plain,
-    /// TLS-protected HTTP and WebSocket transport.
+    /// TLS-protected HTTP and WebSocket with mandatory SPKI pinning (`zephyrvoxs://`).
     Tls,
 }
 
 impl TransportScheme {
-    /// Returns the canonical server-card scheme text.
+    /// Returns the canonical server-card URL scheme.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Plain => "zephyrvox",
@@ -28,69 +31,91 @@ impl TransportScheme {
         }
     }
 
-    /// Reports whether the transport requires TLS pinning.
+    /// Reports whether this scheme requires TLS SPKI pinning.
     pub const fn is_tls(self) -> bool {
         matches!(self, Self::Tls)
     }
 }
 
-/// A 32-byte SPKI SHA-256 fingerprint.
+/// A 32-byte SPKI SHA-256 fingerprint compared in constant time.
 #[derive(Debug, Clone, Copy)]
 pub struct Fingerprint([u8; 32]);
 
 impl Fingerprint {
-    /// Creates a fingerprint from raw SHA-256 bytes.
+    /// Wraps raw SHA-256 bytes.
     pub const fn from_bytes(value: [u8; 32]) -> Self {
         Self(value)
     }
 
-    /// Returns the raw fingerprint bytes.
+    /// Returns the raw 32-byte digest.
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 
-    /// Parses exactly 64 lowercase hexadecimal characters.
-    pub fn parse_hex(value: &str) -> Result<Self, ServerCardError> {
+    /// Leniently parses a human-pasted SHA-256 fingerprint.
+    ///
+    /// Accepts optional leading `sha256:` / `SHA256:` prefix, uppercase or
+    /// lowercase hex digits, and `:`, `-`, or whitespace separators.
+    pub fn parse(input: &str) -> Result<Self, ServerCardError> {
+        let trimmed = input.trim();
+        let body = trimmed
+            .strip_prefix("sha256:")
+            .or_else(|| trimmed.strip_prefix("SHA256:"))
+            .or_else(|| trimmed.strip_prefix("Sha256:"))
+            .unwrap_or(trimmed);
+
+        let mut cleaned = String::with_capacity(64);
+        for ch in body.chars() {
+            if matches!(ch, ':' | '-' | ' ' | '\t' | '\r' | '\n') {
+                continue;
+            }
+            if !ch.is_ascii_hexdigit() {
+                return Err(ServerCardError::InvalidFingerprint {
+                    value: input.to_owned(),
+                });
+            }
+            cleaned.push(ch.to_ascii_lowercase());
+        }
+        Self::parse_canonical(&cleaned).map_err(|_| ServerCardError::InvalidFingerprint {
+            value: input.to_owned(),
+        })
+    }
+
+    /// Strictly parses exactly 64 lowercase hexadecimal characters.
+    pub fn parse_canonical(value: &str) -> Result<Self, ServerCardError> {
         if value.len() != 64 {
             return Err(ServerCardError::InvalidFingerprint {
                 value: value.to_owned(),
             });
         }
-
         let mut output = [0_u8; 32];
         for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
-            let high = hex_value(pair[0]).ok_or_else(|| ServerCardError::InvalidFingerprint {
-                value: value.to_owned(),
-            })?;
-            let low = hex_value(pair[1]).ok_or_else(|| ServerCardError::InvalidFingerprint {
-                value: value.to_owned(),
-            })?;
+            let high =
+                lower_hex_value(pair[0]).ok_or_else(|| ServerCardError::InvalidFingerprint {
+                    value: value.to_owned(),
+                })?;
+            let low =
+                lower_hex_value(pair[1]).ok_or_else(|| ServerCardError::InvalidFingerprint {
+                    value: value.to_owned(),
+                })?;
             output[index] = (high << 4) | low;
         }
         Ok(Self(output))
     }
 
-    /// Returns canonical lowercase hexadecimal text.
+    /// Returns canonical 64-character lowercase hexadecimal text.
     pub fn to_hex(self) -> String {
-        let mut output = String::with_capacity(64);
+        let mut out = String::with_capacity(64);
         for byte in self.0 {
-            output.push(hex_digit(byte >> 4));
-            output.push(hex_digit(byte & 0x0f));
+            out.push(hex_digit(byte >> 4));
+            out.push(hex_digit(byte & 0x0f));
         }
-        output
+        out
     }
 
-    /// Compares two fingerprints without exiting early on a differing byte.
-    ///
-    /// TLS pin verification should use this method, or the `PartialEq`
-    /// implementation which delegates to it, after validating the peer
-    /// certificate and hostname.
+    /// Compares two fingerprints in constant time.
     pub fn ct_eq(&self, other: &Self) -> bool {
-        let mut difference = 0_u8;
-        for (left, right) in self.0.iter().zip(other.0) {
-            difference |= left ^ right;
-        }
-        difference == 0
+        bool::from(self.0.ct_eq(&other.0))
     }
 }
 
@@ -109,12 +134,33 @@ impl Hash for Fingerprint {
 }
 
 impl fmt::Display for Fingerprint {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.to_hex())
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
     }
 }
 
-fn hex_value(value: u8) -> Option<u8> {
+impl FromStr for Fingerprint {
+    type Err = ServerCardError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for Fingerprint {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for Fingerprint {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(de::Error::custom)
+    }
+}
+
+fn lower_hex_value(value: u8) -> Option<u8> {
     match value {
         b'0'..=b'9' => Some(value - b'0'),
         b'a'..=b'f' => Some(value - b'a' + 10),
@@ -127,7 +173,7 @@ fn hex_digit(value: u8) -> char {
 }
 
 /// A parsed and validated CommunityServer connection card.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ServerCard {
     scheme: TransportScheme,
     host: String,
@@ -138,9 +184,8 @@ pub struct ServerCard {
 }
 
 impl fmt::Debug for ServerCard {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ServerCard")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ServerCard")
             .field("scheme", &self.scheme)
             .field("host", &self.host)
             .field("port", &self.port)
@@ -152,7 +197,7 @@ impl fmt::Debug for ServerCard {
 }
 
 impl ServerCard {
-    /// Constructs a v1 card and validates its TLS and host invariants.
+    /// Constructs a validated Protocol v1 server card.
     pub fn new(
         host: impl Into<String>,
         port: u16,
@@ -170,12 +215,10 @@ impl ServerCard {
         if !scheme.is_tls() && fingerprint.is_some() {
             return Err(ServerCardError::UnexpectedFingerprint);
         }
-
-        let invite = invite.and_then(|invite| {
-            let invite = invite.trim().to_owned();
-            (!invite.is_empty()).then_some(invite)
+        let invite = invite.and_then(|code| {
+            let trimmed = code.trim().to_owned();
+            (!trimmed.is_empty()).then_some(trimmed)
         });
-
         Ok(Self {
             scheme,
             host,
@@ -186,10 +229,13 @@ impl ServerCard {
         })
     }
 
-    /// Parses a canonical or compatible server-card URL.
+    /// Parses a `zephyrvox://` or `zephyrvoxs://` server-card URL.
+    ///
+    /// Query parameters may appear in any order, unknown future parameters are
+    /// ignored for forward compatibility, and `fp` accepts lenient formatting.
     pub fn parse(value: &str) -> Result<Self, ServerCardError> {
-        let url =
-            Url::parse(value).map_err(|error| ServerCardError::InvalidUrl(error.to_string()))?;
+        let url = Url::parse(value.trim())
+            .map_err(|error| ServerCardError::InvalidUrl(error.to_string()))?;
         let scheme = match url.scheme() {
             "zephyrvox" => TransportScheme::Plain,
             "zephyrvoxs" => TransportScheme::Tls,
@@ -210,7 +256,6 @@ impl ServerCard {
                 "server cards must not contain a path".to_owned(),
             ));
         }
-
         let port = url.port().ok_or(ServerCardError::MissingPort)?;
         let host = url
             .host_str()
@@ -219,31 +264,31 @@ impl ServerCard {
         let mut version = None;
         let mut fingerprint = None;
         let mut invite = None;
-        for (key, value) in url.query_pairs() {
+        for (key, val) in url.query_pairs() {
             match key.as_ref() {
                 "v" => {
                     if version.is_some() {
                         return Err(ServerCardError::DuplicateQuery("v".to_owned()));
                     }
                     version = Some(
-                        value
-                            .parse::<u8>()
-                            .map_err(|_| ServerCardError::InvalidVersion(value.into_owned()))?,
+                        val.parse::<u8>()
+                            .map_err(|_| ServerCardError::InvalidVersion(val.into_owned()))?,
                     );
                 }
                 "fp" => {
                     if fingerprint.is_some() {
                         return Err(ServerCardError::DuplicateQuery("fp".to_owned()));
                     }
-                    fingerprint = Some(Fingerprint::parse_hex(&value)?);
+                    fingerprint = Some(Fingerprint::parse(&val)?);
                 }
                 "invite" => {
                     if invite.is_some() {
                         return Err(ServerCardError::DuplicateQuery("invite".to_owned()));
                     }
-                    invite = Some(value.into_owned());
+                    invite = Some(val.into_owned());
                 }
-                other => return Err(ServerCardError::UnknownQuery(other.to_owned())),
+                // Forward-compatible: ignore unknown query parameters.
+                _ => {}
             }
         }
 
@@ -252,6 +297,29 @@ impl ServerCard {
             return Err(ServerCardError::UnsupportedVersion(version));
         }
         Self::new(host, port, scheme, fingerprint, invite)
+    }
+
+    /// Returns a cloned card with a replaced SPKI fingerprint (switching scheme to TLS).
+    pub fn with_fingerprint(&self, fingerprint: Fingerprint) -> Self {
+        let mut next = self.clone();
+        next.scheme = TransportScheme::Tls;
+        next.fingerprint = Some(fingerprint);
+        next
+    }
+
+    /// Returns a cloned card with the given optional invite code.
+    pub fn with_invite(&self, invite: Option<String>) -> Self {
+        let mut next = self.clone();
+        next.invite = invite.and_then(|code| {
+            let trimmed = code.trim().to_owned();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
+        next
+    }
+
+    /// Returns a cloned card with any invite code stripped.
+    pub fn without_invite(&self) -> Self {
+        self.with_invite(None)
     }
 
     /// Returns the transport scheme.
@@ -264,37 +332,33 @@ impl ServerCard {
         &self.host
     }
 
-    /// Returns the explicit server-card port.
+    /// Returns the explicit port.
     pub const fn port(&self) -> u16 {
         self.port
     }
 
-    /// Returns the pinned SPKI fingerprint, if this is a TLS card.
+    /// Returns the pinned SPKI fingerprint when using TLS.
     pub const fn fingerprint(&self) -> Option<Fingerprint> {
         self.fingerprint
     }
 
-    /// Returns the optional invite token.
+    /// Returns the optional invite code.
     pub fn invite(&self) -> Option<&str> {
         self.invite.as_deref()
     }
 
-    /// Returns the one protocol version carried by this card.
+    /// Returns the protocol version carried by this card.
     pub const fn protocol_version(&self) -> u8 {
         self.protocol_version
     }
 
-    /// Renders the card as a stable URL with deterministic query ordering.
+    /// Renders the card in canonical URL form with deterministic query order (`v`, `fp`, `invite`).
     pub fn render(&self) -> String {
-        let host = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        let mut query = Serializer::new(String::new());
+        let host = self.formatted_host();
+        let mut query = QuerySerializer::new(String::new());
         query.append_pair("v", &self.protocol_version.to_string());
-        if let Some(fingerprint) = self.fingerprint {
-            query.append_pair("fp", &fingerprint.to_hex());
+        if let Some(fp) = self.fingerprint {
+            query.append_pair("fp", &fp.to_hex());
         }
         if let Some(invite) = &self.invite {
             query.append_pair("invite", invite);
@@ -308,9 +372,79 @@ impl ServerCard {
         )
     }
 
-    /// Converts the rendered card into a URL for HTTP/WebSocket base paths.
-    pub fn to_url(&self) -> Result<Url, ServerCardError> {
-        Url::parse(&self.render()).map_err(|error| ServerCardError::InvalidUrl(error.to_string()))
+    /// Returns the HTTP(S) base URL (`http(s)://<host>:<port>`) with no trailing slash.
+    pub fn http_origin(&self) -> String {
+        let proto = if self.scheme.is_tls() {
+            "https"
+        } else {
+            "http"
+        };
+        format!("{proto}://{}:{}", self.formatted_host(), self.port)
+    }
+
+    /// Builds a full HTTP(S) URL for a path relative to `/api/v1` (or an absolute path starting with `/`).
+    pub fn http_url(&self, path: &str) -> Result<Url, ServerCardError> {
+        let full = if path.starts_with('/') {
+            format!("{}{}", self.http_origin(), path)
+        } else {
+            format!("{}{API_PREFIX}/{path}", self.http_origin())
+        };
+        Url::parse(&full).map_err(|error| ServerCardError::InvalidUrl(error.to_string()))
+    }
+
+    /// Builds the WebSocket upgrade URL (`ws(s)://<host>:<port><ws_path>[?replaces=...]`).
+    pub fn ws_url(
+        &self,
+        ws_path: &str,
+        replaces: Option<ControlConnectionId>,
+    ) -> Result<Url, ServerCardError> {
+        let proto = if self.scheme.is_tls() { "wss" } else { "ws" };
+        let path = if ws_path.starts_with('/') {
+            ws_path.to_owned()
+        } else {
+            format!("/{ws_path}")
+        };
+        let mut url = Url::parse(&format!("{proto}://{}:{}{path}", self.formatted_host(), self.port))
+            .map_err(|error| ServerCardError::InvalidUrl(error.to_string()))?;
+        if let Some(old_id) = replaces {
+            url.query_pairs_mut().append_pair("replaces", &old_id.to_hex());
+        }
+        Ok(url)
+    }
+
+    fn formatted_host(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        }
+    }
+}
+
+impl fmt::Display for ServerCard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.render())
+    }
+}
+
+impl FromStr for ServerCard {
+    type Err = ServerCardError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for ServerCard {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.render())
+    }
+}
+
+impl<'de> Deserialize<'de> for ServerCard {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(de::Error::custom)
     }
 }
 
@@ -318,12 +452,11 @@ fn normalize_host(host: String) -> Result<String, ServerCardError> {
     let host = host.trim();
     let host = host
         .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
+        .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
     if host.is_empty() || host.len() > 253 || host.chars().any(char::is_whitespace) {
         return Err(ServerCardError::InvalidHost(host.to_owned()));
     }
-
     if let Ok(address) = IpAddr::from_str(host) {
         return Ok(address.to_string());
     }
@@ -337,7 +470,7 @@ fn normalize_host(host: String) -> Result<String, ServerCardError> {
             || label.ends_with('-')
             || label
                 .bytes()
-                .any(|value| !(value.is_ascii_alphanumeric() || value == b'-'))
+                .any(|b| !(b.is_ascii_alphanumeric() || b == b'-'))
         {
             return Err(ServerCardError::InvalidHost(host.to_owned()));
         }
@@ -345,49 +478,46 @@ fn normalize_host(host: String) -> Result<String, ServerCardError> {
     Ok(host.to_ascii_lowercase())
 }
 
-/// Errors raised while parsing or rendering a server card.
+/// Errors raised when parsing or validating a [`ServerCard`] or [`Fingerprint`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ServerCardError {
-    /// The URL parser rejected the card.
+    /// URL parser rejected the input or forbidden components were present.
     #[error("invalid server card URL: {0}")]
     InvalidUrl(String),
-    /// The scheme was not one of the two supported card schemes.
+    /// Scheme was neither `zephyrvox` nor `zephyrvoxs`.
     #[error("unsupported server card scheme: {0}")]
     UnsupportedScheme(String),
-    /// The URL did not carry an explicit port.
-    #[error("server card must contain an explicit port")]
+    /// Explicit port was omitted.
+    #[error("server card must specify an explicit port")]
     MissingPort,
-    /// The host was empty or outside the accepted DNS/IP grammar.
+    /// Hostname or IP was invalid.
     #[error("invalid server card host: {0}")]
     InvalidHost(String),
-    /// The card omitted the protocol version query.
-    #[error("server card must contain a v query parameter")]
+    /// Protocol version query parameter `v` was omitted.
+    #[error("server card must specify protocol version parameter `v`")]
     MissingVersion,
-    /// The card carried a malformed protocol version.
+    /// Protocol version parameter could not be parsed.
     #[error("invalid protocol version: {0}")]
     InvalidVersion(String),
-    /// The card used a version not supported by this SDK.
+    /// Protocol version is not supported by this SDK.
     #[error("unsupported protocol version: {0}")]
     UnsupportedVersion(u8),
-    /// A query parameter appeared more than once.
+    /// Duplicate query parameter appeared.
     #[error("duplicate server card query parameter: {0}")]
     DuplicateQuery(String),
-    /// A query parameter is not part of the card contract.
-    #[error("unknown server card query parameter: {0}")]
-    UnknownQuery(String),
-    /// TLS cards must pin an SPKI fingerprint.
-    #[error("TLS server cards require an SPKI fingerprint")]
+    /// `zephyrvoxs://` card omitted the mandatory `fp` SPKI pin.
+    #[error("TLS server cards require an SPKI fingerprint (`fp`)")]
     MissingFingerprint,
-    /// Plain cards must not carry TLS-only pinning.
+    /// `zephyrvox://` plaintext card unexpectedly carried an SPKI pin.
     #[error("plain server cards must not carry an SPKI fingerprint")]
     UnexpectedFingerprint,
-    /// The fingerprint was not exactly 64 hexadecimal characters.
+    /// Fingerprint text did not decode to 32 SHA-256 bytes.
     #[error("invalid SPKI fingerprint: {value}")]
     InvalidFingerprint {
-        /// The non-canonical fingerprint text supplied by the caller.
+        /// Original caller input.
         value: String,
     },
-    /// The port was zero.
+    /// Port number was zero.
     #[error("server card port must be non-zero")]
     InvalidPort,
 }

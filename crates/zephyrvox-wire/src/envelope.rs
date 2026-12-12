@@ -1,155 +1,87 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
-use serde::{Serialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
+use zephyrvox_types::{ErrorCode, ProtocolError};
 
-/// The JSON envelope used by every body-bearing HTTP response.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
-pub struct ApiEnvelope<T> {
-    /// Zero for success, endpoint-local or global error code otherwise.
-    pub code: i32,
-    /// Human-readable status message.
-    pub message: String,
-    /// Typed success data, or null for the usual error response.
-    pub data: Option<T>,
+/// Standard Protocol v1 paginated list payload shared by every list endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Page<T> {
+    /// Items on the current page.
+    pub items: Vec<T>,
+    /// Total matching items across all pages.
+    pub total: u64,
+    /// Requested page size limit.
+    pub limit: u64,
+    /// Requested page offset.
+    pub offset: u64,
 }
 
-impl<T> ApiEnvelope<T> {
-    /// Creates a successful response envelope.
-    pub fn success(data: T) -> Self {
-        Self {
-            code: 0,
-            message: String::new(),
-            data: Some(data),
-        }
-    }
-
-    /// Reports whether the envelope has the protocol success code.
-    pub const fn is_success(&self) -> bool {
-        self.code == 0
-    }
-
-    /// Maps a successful optional body into another typed envelope.
-    pub fn map<U>(self, map: impl FnOnce(T) -> U) -> ApiEnvelope<U> {
-        ApiEnvelope {
-            code: self.code,
-            message: self.message,
-            data: self.data.map(map),
-        }
-    }
-}
-
-impl<T> ApiEnvelope<T>
-where
-    T: Serialize,
-{
-    /// Converts a response envelope into a typed result.
-    ///
-    /// Error data is inspected for the global validation shape
-    /// data.fields, while successful data must be present.
-    pub fn into_result(self) -> Result<T, EnvelopeError> {
-        if self.code == 0 {
-            if !self.message.is_empty() {
-                return Err(EnvelopeError::NonEmptySuccessMessage);
-            }
-            return self.data.ok_or(EnvelopeError::MissingSuccessData);
-        }
-
-        let data = self
-            .data
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|error| EnvelopeError::DataSerialization(error.to_string()))?;
-        let fields = extract_field_errors(data.as_ref());
-        Err(EnvelopeError::Api(ApiError {
-            http_status: None,
-            endpoint: None,
-            code: self.code,
-            message: self.message,
-            fields,
-            retryable: false,
-        }))
-    }
-}
-
-impl ApiEnvelope<Value> {
-    /// Decodes a successful envelope's data into a concrete response type.
-    pub fn into_typed<T: DeserializeOwned>(self) -> Result<T, EnvelopeError> {
-        let value = self.into_result()?;
-        serde_json::from_value(value)
-            .map_err(|error| EnvelopeError::DataDeserialization(error.to_string()))
-    }
-}
-
-fn extract_field_errors(data: Option<&Value>) -> BTreeMap<String, String> {
-    let Some(fields) = data
-        .and_then(Value::as_object)
-        .and_then(|object| object.get("fields"))
-        .and_then(Value::as_object)
-    else {
-        return BTreeMap::new();
-    };
-
-    fields
-        .iter()
-        .filter_map(|(field, message)| {
-            message
-                .as_str()
-                .map(|message| (field.clone(), message.to_owned()))
-        })
-        .collect()
-}
-
-/// The normalized API error returned by an unsuccessful envelope.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("API error {code}: {message}")]
-pub struct ApiError {
-    /// HTTP status when the transport layer has attached response context.
-    pub http_status: Option<u16>,
-    /// Request path or endpoint name when known.
-    pub endpoint: Option<String>,
-    /// Endpoint-local or global error code.
-    pub code: i32,
-    /// Human-readable server message.
-    pub message: String,
-    /// Field-level messages for global code 1000 responses.
-    pub fields: BTreeMap<String, String>,
-    /// Whether retrying the same logical operation is safe by contract.
-    pub retryable: bool,
-}
-
-impl ApiError {
-    /// Attaches HTTP context without changing the endpoint business code.
-    pub fn with_http_context(
-        mut self,
-        http_status: u16,
-        endpoint: impl Into<String>,
-        retryable: bool,
-    ) -> Self {
-        self.http_status = Some(http_status);
-        self.endpoint = Some(endpoint.into());
-        self.retryable = retryable;
-        self
-    }
-}
-
-/// Errors raised while interpreting an HTTP response envelope.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+/// Errors produced while decoding a Protocol v1 JSON API envelope.
+#[derive(Debug, Error)]
 pub enum EnvelopeError {
-    /// The server returned a non-zero API code.
-    #[error(transparent)]
-    Api(#[from] ApiError),
-    /// A success envelope omitted its data value.
-    #[error("successful API envelope omitted data")]
-    MissingSuccessData,
-    /// A success envelope violated the empty-message convention.
-    #[error("successful API envelope must have an empty message")]
-    NonEmptySuccessMessage,
-    /// Error data could not be converted to JSON for inspection.
-    #[error("could not serialize API error data: {0}")]
-    DataSerialization(String),
-    /// Successful JSON data could not be decoded into the requested type.
-    #[error("could not deserialize API response data: {0}")]
-    DataDeserialization(String),
+    /// Response body was not valid JSON or did not match the expected schema.
+    #[error("malformed response envelope: {0}")]
+    Malformed(#[from] serde_json::Error),
+    /// Server returned a non-`"ok"` semantic error envelope.
+    #[error("{0}")]
+    Protocol(#[from] Box<ProtocolError>),
+    /// Envelope succeeded (`"ok"`) but omitted required `data`.
+    #[error("successful response envelope omitted data")]
+    MissingData,
+}
+
+#[derive(Deserialize)]
+struct RawEnvelope {
+    code: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    retryable: Option<bool>,
+    #[serde(default)]
+    data: Option<serde_json::Value>,
+}
+
+/// Decodes a Protocol v1 HTTP response envelope into `T` or a structured [`ProtocolError`].
+pub fn decode_envelope<T: DeserializeOwned>(
+    body: &[u8],
+    retry_after: Option<Duration>,
+) -> Result<T, EnvelopeError> {
+    let raw: RawEnvelope = serde_json::from_slice(body)?;
+    if raw.code == "ok" {
+        let data = raw.data.unwrap_or(serde_json::Value::Null);
+        return serde_json::from_value(data).map_err(EnvelopeError::Malformed);
+    }
+
+    let code = ErrorCode::parse(&raw.code);
+    let mut fields = BTreeMap::new();
+    let mut details = serde_json::Value::Null;
+
+    if let Some(data) = raw.data {
+        if let Some(obj) = data.as_object() {
+            if let Some(raw_fields) = obj.get("fields").and_then(|v| v.as_object()) {
+                for (k, v) in raw_fields {
+                    if let Some(msg) = v.as_str() {
+                        fields.insert(k.clone(), msg.to_owned());
+                    }
+                }
+            }
+            if let Some(raw_details) = obj.get("details") {
+                details = raw_details.clone();
+            } else if !obj.contains_key("fields") {
+                details = data;
+            }
+        } else if !data.is_null() {
+            details = data;
+        }
+    }
+
+    Err(EnvelopeError::Protocol(Box::new(ProtocolError {
+        code,
+        message: raw.message,
+        retryable: raw.retryable.unwrap_or(false),
+        fields,
+        details,
+        retry_after,
+    })))
 }

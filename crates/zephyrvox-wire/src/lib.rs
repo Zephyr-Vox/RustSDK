@@ -1,4 +1,9 @@
-//! Wire-level contracts shared by the SDK transports.
+//! Wire-format primitives shared across ZephyrVox HTTP, WebSocket, and UDP crates.
+//!
+//! Includes [`ServerCard`] and lenient [`Fingerprint`] parsing, Protocol v1
+//! HTTP envelopes and pagination, custom HTTP header parsing, WebSocket close
+//! code classification, UDP ZVX1 framing constants, and the shared TLS SPKI
+//! pin verifier ([`tls`]).
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -7,17 +12,19 @@ mod constants;
 mod envelope;
 mod headers;
 mod server_card;
+#[cfg(feature = "tls")]
+pub mod tls;
 
 pub use constants::{
-    CHANNEL_HEADER_SIZE, HEARTBEAT_STREAM_TYPE, MAGIC, MAGIC_TEXT, MAX_PACKET_SIZE,
-    MAX_PAYLOAD_ENCRYPTED, MAX_PAYLOAD_PLAINTEXT, OUTER_HEADER_SIZE, PATH_CHALLENGE_FLAG,
-    PATH_RESPONSE_FLAG, PATH_TOKEN_SIZE, PROTOCOL_VERSION, TAG_SIZE, is_business_stream_type,
-    max_payload,
+    API_PREFIX, PROTOCOL_VERSION, UDP_AEAD_TAG_SIZE, UDP_C2S_MEDIA_HEADER_SIZE,
+    UDP_CONTROL_HEADER_SIZE, UDP_MAGIC, UDP_MAX_PACKET_SIZE, UDP_OUTER_HEADER_SIZE,
+    UDP_PATH_TOKEN_SIZE, UDP_PING_PAYLOAD_SIZE, UDP_PROTOCOL_VERSION, UDP_REPLAY_WINDOW,
+    UDP_S2C_MEDIA_HEADER_SIZE, UdpControlOp, WsCloseCode,
 };
-pub use envelope::{ApiEnvelope, ApiError, EnvelopeError};
+pub use envelope::{EnvelopeError, Page, decode_envelope};
 pub use headers::{
-    AUTHORIZATION, COMMAND_ID, CONTROL_CONNECTION, ETAG, GEID, HeaderError, IDEMPOTENCY_KEY,
-    IF_MATCH, IdempotencyKey, MAX_IDEMPOTENCY_KEY_LENGTH, MIN_IDEMPOTENCY_KEY_LENGTH, PARENT_ETAG,
-    PARENT_IF_MATCH, STATE_CURSOR, STREAM_EPOCH, SYNC_REQUIRED,
+    HEADER_COMMAND_ID, HEADER_ETAG, HEADER_IDEMPOTENCY_KEY, HEADER_IF_MATCH, HEADER_RETRY_AFTER,
+    HEADER_STATE_CURSOR, HEADER_STATE_EPOCH, HEADER_STATE_GEID, HEADER_SYNC_REQUIRED, ResponseMeta,
+    parse_retry_after,
 };
 pub use server_card::{Fingerprint, ServerCard, ServerCardError, TransportScheme};
