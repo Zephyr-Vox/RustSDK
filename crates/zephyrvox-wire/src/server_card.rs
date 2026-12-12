@@ -84,7 +84,7 @@ impl Fingerprint {
                     value: input.to_owned(),
                 });
             }
-            if nibble_count % 2 == 0 {
+            if nibble_count.is_multiple_of(2) {
                 high = nibble;
             } else {
                 output[nibble_count / 2] = (high << 4) | nibble;

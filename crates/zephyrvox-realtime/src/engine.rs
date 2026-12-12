@@ -1246,7 +1246,7 @@ fn compute_renewal_deadline(access_expires_in_ms: i64) -> Instant {
 
 fn generate_request_id() -> String {
     let mut bytes = [0_u8; 12];
-    getrandom::getrandom(&mut bytes).expect("OS CSPRNG unavailable");
+    getrandom::fill(&mut bytes).expect("OS CSPRNG unavailable");
     let mut hex_buf = [0_u8; 24];
     let hex = zephyrvox_types::hex::encode_lower_into(&bytes, &mut hex_buf);
     let mut out = String::with_capacity(28);

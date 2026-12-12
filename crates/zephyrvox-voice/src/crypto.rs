@@ -2,7 +2,7 @@ use std::fmt;
 
 use aes_gcm::{
     Aes256Gcm, Tag,
-    aead::{AeadInPlace, KeyInit},
+    aead::{AeadInOut, KeyInit},
 };
 use hkdf::Hkdf;
 use sha2::Sha256;
@@ -104,7 +104,7 @@ pub(crate) fn seal_in_place(
     let (body, tag_slot) = rest.split_at_mut(body_len);
     let nonce = nonce_for(sequence);
     let tag = cipher
-        .encrypt_in_place_detached((&nonce).into(), header, body)
+        .encrypt_inout_detached((&nonce).into(), header, body.into())
         .map_err(|_| PacketError::AuthenticationFailed)?;
     tag_slot[..UDP_AEAD_TAG_SIZE].copy_from_slice(tag.as_slice());
     Ok(())
@@ -128,10 +128,11 @@ pub(crate) fn open_in_place(
     let body_len = packet.len() - header_len - UDP_AEAD_TAG_SIZE;
     let (header, rest) = packet.split_at_mut(header_len);
     let (body, tag_bytes) = rest.split_at_mut(body_len);
-    let tag = Tag::from_slice(&tag_bytes[..UDP_AEAD_TAG_SIZE]);
+    let tag = Tag::try_from(&tag_bytes[..UDP_AEAD_TAG_SIZE])
+        .map_err(|_| PacketError::AuthenticationFailed)?;
     let nonce = nonce_for(sequence);
     cipher
-        .decrypt_in_place_detached((&nonce).into(), header, body, tag)
+        .decrypt_inout_detached((&nonce).into(), header, body.into(), &tag)
         .map_err(|_| PacketError::AuthenticationFailed)?;
     Ok(body_len)
 }

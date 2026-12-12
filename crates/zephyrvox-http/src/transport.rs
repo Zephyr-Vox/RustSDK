@@ -13,7 +13,10 @@ use tokio::sync::watch;
 use url::Url;
 use zephyrvox_wire::{
     HEADER_IDEMPOTENCY_KEY, ServerCard, TransportScheme,
-    tls::{TlsVerificationFailure, extract_tls_failure, pinned_client_config},
+    tls::{
+        TlsVerificationFailure, ensure_default_crypto_provider, extract_tls_failure,
+        pinned_client_config,
+    },
 };
 
 use crate::{BoxFuture, HttpError};
@@ -173,6 +176,7 @@ impl ReqwestTransport {
     /// - 30s TCP keepalive + 20s HTTP/2 keepalive while idle
     /// - Strict SPKI pin verification via [`zephyrvox_wire::tls`] when `card` uses `zephyrvoxs://`
     pub fn new(card: &ServerCard, request_timeout: Duration) -> Result<Self, HttpError> {
+        let _ = ensure_default_crypto_provider();
         let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(request_timeout)
@@ -188,7 +192,7 @@ impl ReqwestTransport {
             })?;
             let tls_cfg = pinned_client_config(fp)
                 .map_err(|err| HttpError::Transport(format!("invalid TLS configuration: {err}")))?;
-            builder = builder.use_preconfigured_tls(tls_cfg);
+            builder = builder.tls_backend_preconfigured(tls_cfg);
         }
 
         let client = builder

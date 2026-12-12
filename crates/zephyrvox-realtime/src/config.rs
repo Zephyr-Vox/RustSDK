@@ -56,7 +56,7 @@ fn equal_jitter(ceiling: Duration) -> Duration {
     let half = millis / 2;
     let span = millis - half;
     let mut rand_bytes = [0_u8; 8];
-    let offset = if getrandom::getrandom(&mut rand_bytes).is_ok() {
+    let offset = if getrandom::fill(&mut rand_bytes).is_ok() {
         u64::from_le_bytes(rand_bytes) % (span + 1)
     } else {
         span / 2

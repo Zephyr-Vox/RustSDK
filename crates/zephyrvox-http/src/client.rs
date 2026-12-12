@@ -24,7 +24,7 @@ use crate::{
 /// Generates a CSPRNG `Idempotency-Key` conforming to Protocol v1 (`35` chars `[A-Za-z0-9_-]`).
 pub fn generate_idempotency_key() -> String {
     let mut bytes = [0_u8; 16];
-    getrandom::getrandom(&mut bytes).expect("OS CSPRNG unavailable");
+    getrandom::fill(&mut bytes).expect("OS CSPRNG unavailable");
     let mut hex_buf = [0_u8; 32];
     let hex = zephyrvox_types::hex::encode_lower_into(&bytes, &mut hex_buf);
     let mut out = String::with_capacity(35);

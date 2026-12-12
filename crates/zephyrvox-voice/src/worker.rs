@@ -231,11 +231,10 @@ impl WorkerState {
                 if let Ok(n) = self
                     .codec
                     .encode_path_response_into(seq, &token, &mut self.send_buf)
+                    && self.socket.send(&self.send_buf[..n]).await.is_ok()
                 {
-                    if self.socket.send(&self.send_buf[..n]).await.is_ok() {
-                        self.metrics.packets_sent = self.metrics.packets_sent.saturating_add(1);
-                        self.path_challenge_answered = true;
-                    }
+                    self.metrics.packets_sent = self.metrics.packets_sent.saturating_add(1);
+                    self.path_challenge_answered = true;
                 }
                 if self.metrics.status == VoiceStatus::Connecting {
                     self.set_status(VoiceStatus::ValidatingPath);

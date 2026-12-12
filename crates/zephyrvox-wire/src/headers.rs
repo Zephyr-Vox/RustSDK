@@ -74,10 +74,10 @@ impl ResponseMeta {
                 }
             } else if name.eq_ignore_ascii_case(HEADER_SYNC_REQUIRED) {
                 meta.sync_required = value.eq_ignore_ascii_case("true");
-            } else if name.eq_ignore_ascii_case(HEADER_RETRY_AFTER) {
-                if let Some(delay) = parse_retry_after(value) {
-                    meta.retry_after = Some(delay);
-                }
+            } else if name.eq_ignore_ascii_case(HEADER_RETRY_AFTER)
+                && let Some(delay) = parse_retry_after(value)
+            {
+                meta.retry_after = Some(delay);
             }
         }
         meta

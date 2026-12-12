@@ -49,9 +49,9 @@ pub const fn decode_nibble(b: u8) -> Option<u8> {
 /// Returns `Err(offset)` on the first invalid character (caller validates length first).
 pub fn decode_lower_exact<const N: usize>(value: &str) -> Result<[u8; N], usize> {
     let mut output = [0_u8; N];
-    for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
-        let high = decode_lower_nibble(pair[0]).ok_or(index * 2)?;
-        let low = decode_lower_nibble(pair[1]).ok_or(index * 2 + 1)?;
+    for (index, &[hi, lo]) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let high = decode_lower_nibble(hi).ok_or(index * 2)?;
+        let low = decode_lower_nibble(lo).ok_or(index * 2 + 1)?;
         output[index] = (high << 4) | low;
     }
     Ok(output)

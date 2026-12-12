@@ -82,13 +82,32 @@ pub fn extract_tls_failure(error: &(dyn StdError + 'static)) -> Option<TlsVerifi
     None
 }
 
+/// Ensures a process-wide `rustls` [`CryptoProvider`] is installed and returns it.
+///
+/// Respects any provider already installed by the host application; otherwise
+/// installs the `ring` provider so CMake-free cross-platform desktop builds and
+/// `reqwest` (`rustls-no-provider`) initialize cleanly without panicking.
+pub fn ensure_default_crypto_provider() -> Arc<CryptoProvider> {
+    if let Some(existing) = CryptoProvider::get_default() {
+        return Arc::clone(existing);
+    }
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = provider.install_default();
+    if let Some(installed) = CryptoProvider::get_default() {
+        return Arc::clone(installed);
+    }
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Builds a `rustls::ClientConfig` pinning the server leaf SPKI fingerprint.
 ///
 /// Validates SPKI pin, hostname/IP SAN matching, certificate validity period,
 /// and TLS 1.2/1.3 handshake signatures while supporting both self-signed and
 /// externally CA-signed server certificates.
 pub fn pinned_client_config(expected: Fingerprint) -> Result<rustls::ClientConfig, TlsError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = ensure_default_crypto_provider();
     let verifier = Arc::new(PinnedServerCertVerifier {
         expected,
         provider: Arc::clone(&provider),
@@ -375,7 +394,7 @@ mod tests {
         let expected = Fingerprint::parse_canonical(TEST_LEAF_SPKI_HEX).unwrap();
         let verifier = PinnedServerCertVerifier {
             expected,
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: ensure_default_crypto_provider(),
         };
         let now = UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000));
         let server_name = ServerName::try_from("localhost").unwrap();
@@ -395,7 +414,7 @@ mod tests {
         let wrong_expected = Fingerprint::from_bytes([0_u8; 32]);
         let wrong_verifier = PinnedServerCertVerifier {
             expected: wrong_expected,
-            provider: Arc::new(rustls::crypto::ring::default_provider()),
+            provider: ensure_default_crypto_provider(),
         };
         let err = wrong_verifier
             .verify_server_cert(
