@@ -1,5 +1,5 @@
 use thiserror::Error;
-use zephyrvox_http::{CredentialStoreError, HttpError};
+use zephyrvox_http::HttpError;
 use zephyrvox_realtime::RealtimeError;
 use zephyrvox_types::{AuthRevokedReason, ErrorCode, ProtocolError};
 use zephyrvox_voice::VoiceError;
@@ -11,7 +11,7 @@ pub enum SdkError {
     /// Server card or endpoint configuration was invalid.
     #[error(transparent)]
     ServerCard(#[from] ServerCardError),
-    /// HTTP REST request failed.
+    /// HTTP REST request or credential store operation failed.
     #[error(transparent)]
     Http(#[from] HttpError),
     /// WebSocket control connection or WS command failed.
@@ -20,9 +20,6 @@ pub enum SdkError {
     /// UDP voice transport failed.
     #[error(transparent)]
     Voice(#[from] VoiceError),
-    /// Host credential store failed.
-    #[error(transparent)]
-    CredentialStore(#[from] CredentialStoreError),
     /// Requested operation requires an active `Live` control connection.
     #[error("control connection is not connected")]
     NotConnected,

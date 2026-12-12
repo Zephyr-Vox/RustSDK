@@ -1,8 +1,3 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
-
 use tokio::sync::{broadcast, watch};
 use zephyrvox_types::{
     ActiveVoiceStreams, InboundMedia, OutboundMedia, Snowflake, VoiceSessionId, VoiceStatus,
@@ -13,13 +8,13 @@ use zephyrvox_voice::{VoiceError, VoiceSession as RawVoiceSession};
 /// Generation-isolated handle to a live voice session managed by [`crate::Client`].
 ///
 /// If the user moves channels or starts a newer voice session, stale `VoiceSession`
-/// handles automatically observe generation mismatch and cannot accidentally close
-/// or disrupt the active newer session.
+/// handles automatically observe generation mismatch and cannot accidentally close,
+/// transmit into, or disrupt the active newer session.
 #[derive(Clone)]
 pub struct VoiceSession {
     raw: RawVoiceSession,
     generation: u64,
-    active_generation: Arc<AtomicU64>,
+    generation_rx: watch::Receiver<u64>,
     channel_id: Snowflake,
 }
 
@@ -39,12 +34,12 @@ impl VoiceSession {
         raw: RawVoiceSession,
         channel_id: Snowflake,
         generation: u64,
-        active_generation: Arc<AtomicU64>,
+        generation_rx: watch::Receiver<u64>,
     ) -> Self {
         Self {
             raw,
             generation,
-            active_generation,
+            generation_rx,
             channel_id,
         }
     }
@@ -61,14 +56,14 @@ impl VoiceSession {
         Self {
             raw: self.raw.clone(),
             generation,
-            active_generation: Arc::clone(&self.active_generation),
+            generation_rx: self.generation_rx.clone(),
             channel_id,
         }
     }
 
     /// Reports whether this handle still belongs to the client's current voice generation.
     pub fn is_current(&self) -> bool {
-        self.active_generation.load(Ordering::Acquire) == self.generation
+        *self.generation_rx.borrow() == self.generation
     }
 
     /// Returns the 128-bit UDP voice session identifier.
@@ -91,7 +86,7 @@ impl VoiceSession {
         self.raw.is_encrypted()
     }
 
-    /// Synchronously returns the current UDP transport status.
+    /// Synchronously returns the current UDP transport status (`Closed` if superseded).
     pub fn status(&self) -> VoiceStatus {
         if !self.is_current() {
             return VoiceStatus::Closed;
@@ -106,6 +101,12 @@ impl VoiceSession {
 
     /// Synchronously returns locally observed UDP transport metrics (including RTT).
     pub fn metrics(&self) -> VoiceTransportMetrics {
+        if !self.is_current() {
+            return VoiceTransportMetrics {
+                status: VoiceStatus::Closed,
+                ..Default::default()
+            };
+        }
         self.raw.metrics()
     }
 
@@ -116,6 +117,9 @@ impl VoiceSession {
 
     /// Synchronously returns the debounced snapshot of currently active speakers.
     pub fn active_streams(&self) -> ActiveVoiceStreams {
+        if !self.is_current() {
+            return ActiveVoiceStreams::default();
+        }
         self.raw.active_streams()
     }
 
@@ -152,14 +156,17 @@ impl VoiceSession {
         }
     }
 
-    /// Awaits until the bidirectional UDP path is confirmed ([`VoiceStatus::Active`]).
+    /// Awaits until the bidirectional UDP path is confirmed ([`VoiceStatus::Active`]),
+    /// returning immediately with [`VoiceError::Closed`] if superseded or terminated.
     pub async fn wait_until_active(&self) -> Result<(), VoiceError> {
-        let mut rx = self.subscribe_status();
+        let mut status_rx = self.subscribe_status();
+        let mut gen_rx = self.generation_rx.clone();
+        gen_rx.borrow_and_update();
         loop {
             if !self.is_current() {
                 return Err(VoiceError::Closed);
             }
-            match *rx.borrow() {
+            match *status_rx.borrow() {
                 VoiceStatus::Active => return Ok(()),
                 VoiceStatus::Closed | VoiceStatus::Unreachable | VoiceStatus::Revoked(_) => {
                     return Err(VoiceError::Closed);
@@ -168,8 +175,17 @@ impl VoiceSession {
                 | VoiceStatus::ValidatingPath
                 | VoiceStatus::Migrating => {}
             }
-            if rx.changed().await.is_err() {
-                return Err(VoiceError::Closed);
+            tokio::select! {
+                res = status_rx.changed() => {
+                    if res.is_err() {
+                        return Err(VoiceError::Closed);
+                    }
+                }
+                res = gen_rx.changed() => {
+                    if res.is_err() || !self.is_current() {
+                        return Err(VoiceError::Closed);
+                    }
+                }
             }
         }
     }

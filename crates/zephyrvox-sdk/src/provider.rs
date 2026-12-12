@@ -50,7 +50,8 @@ impl RealtimeProvider for HttpRealtimeProvider {
     fn on_epoch_changed(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             if let Ok(resp) = self.api.metadata().await {
-                *self.metadata.write().expect("metadata lock poisoned") = Some(Arc::new(resp.data));
+                *self.metadata.write().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Arc::new(resp.data));
             }
         })
     }
@@ -64,11 +65,14 @@ fn map_http_to_realtime(err: HttpError) -> RealtimeError {
             RealtimeError::TlsPinMismatch { expected, actual }
         }
         HttpError::TlsInvalidCertificate => RealtimeError::TlsInvalidCertificate,
+        HttpError::CredentialStore(store_err) => {
+            RealtimeError::CredentialStore(store_err.to_string())
+        }
         HttpError::Api {
             status,
             error,
             meta,
-        } => RealtimeError::UpgradeRejected {
+        } => RealtimeError::HttpApi {
             status,
             code: Some(error.code),
             retry_after: error.retry_after.or(meta.retry_after),
