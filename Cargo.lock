@@ -1650,18 +1650,18 @@ dependencies = [
 name = "zephyrvox-http"
 version = "0.1.0"
 dependencies = [
- "base64",
  "bytes",
+ "getrandom 0.2.17",
+ "http-body",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
- "sha2",
  "thiserror",
  "tokio",
  "url",
  "zephyrvox-types",
  "zephyrvox-wire",
+ "zeroize",
 ]
 
 [[package]]
@@ -1669,10 +1669,9 @@ name = "zephyrvox-realtime"
 version = "0.1.0"
 dependencies = [
  "futures-util",
- "rustls",
+ "getrandom 0.2.17",
  "serde",
  "serde_json",
- "sha2",
  "thiserror",
  "tokio",
  "tokio-tungstenite",
@@ -1701,6 +1700,7 @@ dependencies = [
 name = "zephyrvox-testkit"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "serde",
  "serde_json",
  "thiserror",
@@ -1722,6 +1722,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "zeroize",
 ]
 
 [[package]]
@@ -1732,6 +1733,7 @@ dependencies = [
  "bytes",
  "hkdf",
  "sha2",
+ "subtle",
  "thiserror",
  "tokio",
  "zephyrvox-types",
@@ -1743,8 +1745,12 @@ dependencies = [
 name = "zephyrvox-wire"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
+ "subtle",
  "thiserror",
  "url",
  "zephyrvox-types",

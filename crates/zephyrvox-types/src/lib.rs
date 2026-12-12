@@ -1,28 +1,42 @@
-//! Shared domain types for the ZephyrVox client SDK.
+//! Pure domain types for ZephyrVox Protocol v1.
 //!
-//! This crate intentionally contains no transport implementation.  Its types
-//! are the common vocabulary shared by HTTP, WebSocket, UDP voice, and the
-//! high-level client facade.
+//! This crate has zero networking or async runtime dependencies. Every
+//! identifier, enum, error code, secret wrapper, discovery document, state
+//! event, and immutable state projection is defined once here and shared
+//! across the entire workspace.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-mod errors;
-mod fixed_ids;
+mod enums;
+mod error_code;
 mod ids;
 mod media;
 mod metadata;
-mod opaque;
+mod secrets;
 mod state;
 
-pub use errors::IdError;
-pub use fixed_ids::{ControlConnectionId, SessionId, StreamEpoch, VoiceSessionId};
-pub use ids::{Checkpoint, Cursor, Geid, Snowflake, StreamTypeId};
-pub use media::{InboundMedia, MediaFrame, OutboundMedia};
-pub use metadata::{CodecCapability, Metadata, VoiceEndpoint, VoiceStreamType};
-pub use opaque::Etag;
+pub use enums::{
+    AccessPrincipal, ActivityPrivacy, AuthRevokedReason, ChannelMode, CongestionLevel,
+    ConnectionStatus, MuteKind, Permission, PresenceStatus, RegistrationMode, Scope, Visibility,
+    VoiceAuthorityReason, VoiceJoinAction, VoiceRevocationReason, VoiceStatus,
+};
+pub use error_code::{ErrorCode, ProtocolError};
+pub use ids::{
+    Checkpoint, CommandId, ControlConnectionId, Cursor, EntityVersion, Etag, Geid, IdError,
+    ModerationEpoch, RoleKey, SessionId, Snowflake, StateVersion, StreamEpoch, StreamTypeId,
+    VoiceAuthorityGeneration, VoiceSessionId,
+};
+pub use media::{
+    ActiveVoiceStreams, InboundMedia, OutboundMedia, VoiceStats, VoiceTransportMetrics,
+};
+pub use metadata::{
+    AuthMetadata, Metadata, RealtimeMetadata, ServerInfo, VoiceCodec, VoiceEndpoint, VoiceMetadata,
+    VoiceStreamType,
+};
+pub use secrets::{AccessToken, RefreshToken, SecretString, TokenError, TokenPair};
 pub use state::{
-    Channel, ClientState, EventScope, Group, Presence, PresenceActivity, Role, SelfState,
-    SelfUserState, ServerState, SnapshotState, StateEvent, StateSnapshot, User, UserPresence,
-    VoiceAuthority, VoiceMembership,
+    ActiveMute, Channel, ClientState, Group, Presence, PresenceActivity, Role, SelfState,
+    SnapshotState, StateEvent, StateEventKind, StateSnapshot, UserPresence, VoiceAuthority,
+    VoiceAuthorityState, VoiceMembership,
 };
