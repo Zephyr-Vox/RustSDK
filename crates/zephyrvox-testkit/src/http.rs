@@ -1,91 +1,84 @@
-//! Deterministic HTTP transport and response helpers for integration tests.
+use std::{collections::VecDeque, sync::Arc};
 
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
-};
-
-use tokio::sync::Mutex as AsyncMutex;
-
+use bytes::Bytes;
+use serde::Serialize;
+use tokio::sync::Mutex;
 use zephyrvox_http::{BoxFuture, HttpError, HttpRequest, HttpResponse, HttpTransport};
+use zephyrvox_types::ErrorCode;
 
-/// A FIFO HTTP transport fake.
-///
-/// Each call records the complete request value for assertions and consumes
-/// one queued result. The fake is concurrency-safe and therefore exercises the
-/// same shared-request behavior as the production
-/// [`zephyrvox_http::ApiClient`]. Callers should avoid logging recorded bodies
-/// because test requests may contain credentials.
+/// Scripted in-memory [`HttpTransport`] recording every request and replying with queued responses.
 #[derive(Clone, Default)]
-pub struct FakeHttpTransport {
-    responses: Arc<AsyncMutex<VecDeque<Result<HttpResponse, HttpError>>>>,
+pub struct MockHttpTransport {
     requests: Arc<Mutex<Vec<HttpRequest>>>,
+    responses: Arc<Mutex<VecDeque<Result<HttpResponse, HttpError>>>>,
 }
 
-impl FakeHttpTransport {
-    /// Creates an empty fake transport.
+impl MockHttpTransport {
+    /// Creates an empty mock HTTP transport.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Queues one successful response at the back of the FIFO.
-    pub async fn push_response(&self, response: HttpResponse) {
-        self.responses.lock().await.push_back(Ok(response));
+    /// Queues a raw [`HttpResponse`] or transport error.
+    pub async fn enqueue(&self, response: Result<HttpResponse, HttpError>) {
+        self.responses.lock().await.push_back(response);
     }
 
-    /// Queues one transport error at the back of the FIFO.
-    pub async fn push_error(&self, error: HttpError) {
-        self.responses.lock().await.push_back(Err(error));
-    }
-
-    /// Returns all requests observed so far in send order.
-    pub fn requests(&self) -> Vec<HttpRequest> {
-        self.requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    /// Returns a JSON response with an arbitrary HTTP status.
-    pub fn json_response(status: u16, value: serde_json::Value) -> HttpResponse {
-        HttpResponse::new(
+    /// Queues a successful Protocol v1 `{"code":"ok","message":"","data":...}` JSON response.
+    pub async fn enqueue_ok<T: Serialize>(&self, status: u16, data: &T) {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "code": "ok",
+            "message": "",
+            "data": data,
+        }))
+        .expect("serialize ok envelope");
+        self.enqueue(Ok(HttpResponse {
             status,
-            [("content-type".to_owned(), "application/json".to_owned())],
-            serde_json::to_vec(&value).expect("JSON response helper serialization"),
-        )
+            headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            body: Bytes::from(body),
+        }))
+        .await;
     }
 
-    /// Returns a successful CommunityServer JSON envelope.
-    pub fn envelope(data: serde_json::Value) -> HttpResponse {
-        Self::json_response(
-            200,
-            serde_json::json!({"code": 0, "message": "", "data": data}),
-        )
-    }
-
-    /// Returns a structured CommunityServer API error response.
-    pub fn api_error(status: u16, code: i32, message: &str) -> HttpResponse {
-        Self::json_response(
+    /// Queues a Protocol v1 semantic error envelope.
+    pub async fn enqueue_error(
+        &self,
+        status: u16,
+        code: ErrorCode,
+        message: &str,
+        retryable: bool,
+    ) {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "code": code,
+            "message": message,
+            "retryable": retryable,
+        }))
+        .expect("serialize error envelope");
+        self.enqueue(Ok(HttpResponse {
             status,
-            serde_json::json!({"code": code, "message": message, "data": null}),
-        )
+            headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+            body: Bytes::from(body),
+        }))
+        .await;
+    }
+
+    /// Returns a clone of all recorded [`HttpRequest`] values.
+    pub async fn recorded_requests(&self) -> Vec<HttpRequest> {
+        self.requests.lock().await.clone()
     }
 }
 
-impl HttpTransport for FakeHttpTransport {
+impl HttpTransport for MockHttpTransport {
     fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, HttpError>> {
-        let responses = Arc::clone(&self.responses);
         let requests = Arc::clone(&self.requests);
+        let responses = Arc::clone(&self.responses);
         Box::pin(async move {
-            requests
+            requests.lock().await.push(request);
+            responses
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(request);
-            responses.lock().await.pop_front().unwrap_or_else(|| {
-                Err(HttpError::Transport(
-                    "fake HTTP response queue is empty".to_owned(),
-                ))
-            })
+                .await
+                .pop_front()
+                .unwrap_or_else(|| Err(HttpError::Transport("no mock HTTP response queued".to_owned())))
         })
     }
 }

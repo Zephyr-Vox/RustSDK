@@ -1,125 +1,174 @@
-//! In-memory WebSocket session and connector for synchronization tests.
-
-use std::{
-    collections::VecDeque,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::{collections::VecDeque, sync::Arc};
 
 use tokio::sync::{Mutex, mpsc};
-
+use url::Url;
 use zephyrvox_realtime::{
-    AccessToken, BoxFuture, RealtimeError, WebSocketConnector, WebSocketMessage, WebSocketSession,
+    BoxFuture, RealtimeError, WebSocketConnector, WebSocketMessage, WebSocketSession,
 };
+use zephyrvox_types::{
+    AccessToken, AuthRevokedReason, ControlConnectionId, Cursor, Geid, StateEvent, StateVersion,
+    StreamEpoch,
+};
+use zephyrvox_wire::WsCloseCode;
 
-/// One fake WebSocket session consumed by [`FakeWebSocketConnector`].
-pub struct FakeWebSocketSession {
-    incoming: mpsc::Receiver<WebSocketMessage>,
-    outgoing: mpsc::Sender<String>,
+struct ChannelSession {
+    inbound: mpsc::UnboundedReceiver<WebSocketMessage>,
+    outbound: mpsc::UnboundedSender<WebSocketMessage>,
 }
 
-/// The test-side peer for a [`FakeWebSocketSession`].
-pub struct FakeWebSocketPeer {
-    incoming: mpsc::Sender<WebSocketMessage>,
-    outgoing: mpsc::Receiver<String>,
-}
-
-/// Creates one bidirectional in-memory WebSocket pair.
-pub fn websocket_pair(capacity: usize) -> (FakeWebSocketSession, FakeWebSocketPeer) {
-    let (incoming_tx, incoming_rx) = mpsc::channel(capacity.max(1));
-    let (outgoing_tx, outgoing_rx) = mpsc::channel(capacity.max(1));
-    (
-        FakeWebSocketSession {
-            incoming: incoming_rx,
-            outgoing: outgoing_tx,
-        },
-        FakeWebSocketPeer {
-            incoming: incoming_tx,
-            outgoing: outgoing_rx,
-        },
-    )
-}
-
-impl FakeWebSocketPeer {
-    /// Sends one server-to-client transport message.
-    pub async fn send(&self, message: WebSocketMessage) -> Result<(), RealtimeError> {
-        self.incoming
+impl WebSocketSession for ChannelSession {
+    fn send(&mut self, message: WebSocketMessage) -> BoxFuture<'_, Result<(), RealtimeError>> {
+        let res = self
+            .outbound
             .send(message)
-            .await
-            .map_err(|_| RealtimeError::Closed)
+            .map_err(|_| RealtimeError::Transport("mock WS handle dropped".to_owned()));
+        Box::pin(async move { res })
     }
 
-    /// Receives the next client-to-server text frame.
-    pub async fn recv(&mut self) -> Option<String> {
-        self.outgoing.recv().await
-    }
-}
-
-impl WebSocketSession for FakeWebSocketSession {
-    fn send_text<'a>(&'a mut self, text: String) -> BoxFuture<'a, Result<(), RealtimeError>> {
-        Box::pin(async move {
-            self.outgoing
-                .send(text)
-                .await
-                .map_err(|_| RealtimeError::Closed)
-        })
+    fn next_message(&mut self) -> BoxFuture<'_, Result<Option<WebSocketMessage>, RealtimeError>> {
+        Box::pin(async move { Ok(self.inbound.recv().await) })
     }
 
-    fn send_pong<'a>(&'a mut self, _payload: Vec<u8>) -> BoxFuture<'a, Result<(), RealtimeError>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn receive<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<WebSocketMessage>, RealtimeError>> {
-        Box::pin(async move { Ok(self.incoming.recv().await) })
-    }
-
-    fn close<'a>(&'a mut self) -> BoxFuture<'a, Result<(), RealtimeError>> {
+    fn close(&mut self, code: u16, reason: String) -> BoxFuture<'_, Result<(), RealtimeError>> {
+        let _ = self
+            .outbound
+            .send(WebSocketMessage::Close(Some((code, reason))));
         Box::pin(async { Ok(()) })
     }
 }
 
-/// A FIFO connector fake that creates one queued session per connection
-/// attempt.
+/// Server-side handle for driving one mock WebSocket session in tests.
+pub struct MockWsHandle {
+    to_client: mpsc::UnboundedSender<WebSocketMessage>,
+    from_client: mpsc::UnboundedReceiver<WebSocketMessage>,
+}
+
+impl MockWsHandle {
+    /// Sends a raw [`WebSocketMessage`] to the client.
+    pub fn send(&self, msg: WebSocketMessage) {
+        let _ = self.to_client.send(msg);
+    }
+
+    /// Sends a JSON text frame to the client.
+    pub fn send_json(&self, value: &serde_json::Value) {
+        self.send(WebSocketMessage::Text(value.to_string()));
+    }
+
+    /// Sends a Protocol v1 `connection.ready` frame.
+    pub fn send_ready(&self, control_id: ControlConnectionId, access_expires_in_ms: i64) {
+        self.send_json(&serde_json::json!({
+            "type": "connection.ready",
+            "data": {
+                "control_connection_id": control_id,
+                "access_expires_in_ms": access_expires_in_ms,
+                "server_time": 1_000_000,
+            }
+        }));
+    }
+
+    /// Sends a Protocol v1 `sync.complete` frame.
+    pub fn send_sync_complete(
+        &self,
+        sync_id: u64,
+        cursor: &Cursor,
+        stream_epoch: StreamEpoch,
+        geid: Geid,
+        state_version: StateVersion,
+    ) {
+        self.send_json(&serde_json::json!({
+            "type": "sync.complete",
+            "data": {
+                "sync_id": sync_id,
+                "cursor": cursor,
+                "stream_epoch": stream_epoch,
+                "geid": geid,
+                "state_version": state_version,
+            }
+        }));
+    }
+
+    /// Sends a Protocol v1 `state.event` frame.
+    pub fn send_state_event(&self, event: &StateEvent) {
+        self.send_json(&serde_json::json!({
+            "type": "state.event",
+            "data": event,
+        }));
+    }
+
+    /// Sends a Protocol v1 `auth.revoked` frame followed by close code `4002`.
+    pub fn send_auth_revoked(&self, reason: AuthRevokedReason) {
+        self.send_json(&serde_json::json!({
+            "type": "auth.revoked",
+            "data": { "reason": reason }
+        }));
+        self.send(WebSocketMessage::Close(Some((
+            WsCloseCode::AuthRevoked.as_u16(),
+            reason.as_str().to_owned(),
+        ))));
+    }
+
+    /// Receives the next frame sent by the client.
+    pub async fn recv(&mut self) -> Option<WebSocketMessage> {
+        self.from_client.recv().await
+    }
+
+    /// Receives the next client text frame and decodes it as JSON.
+    pub async fn recv_json(&mut self) -> Option<serde_json::Value> {
+        while let Some(msg) = self.recv().await {
+            if let WebSocketMessage::Text(text) = msg {
+                return serde_json::from_str(&text).ok();
+            }
+        }
+        None
+    }
+}
+
+/// Queue-backed [`WebSocketConnector`] recording dialed URLs for deterministic tests.
 #[derive(Clone, Default)]
-pub struct FakeWebSocketConnector {
-    sessions: Arc<Mutex<VecDeque<FakeWebSocketSession>>>,
-    attempts: Arc<AtomicUsize>,
+pub struct MockWsConnector {
+    dialed_urls: Arc<Mutex<Vec<Url>>>,
+    sessions: Arc<Mutex<VecDeque<ChannelSession>>>,
 }
 
-impl FakeWebSocketConnector {
-    /// Creates an empty connector.
+impl MockWsConnector {
+    /// Creates an empty mock WebSocket connector.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Queues a session for the next connection attempt.
-    pub async fn push_session(&self, session: FakeWebSocketSession) {
-        self.sessions.lock().await.push_back(session);
+    /// Queues one mock session and returns its server-side [`MockWsHandle`].
+    pub async fn enqueue_session(&self) -> MockWsHandle {
+        let (to_client, inbound) = mpsc::unbounded_channel();
+        let (outbound, from_client) = mpsc::unbounded_channel();
+        self.sessions
+            .lock()
+            .await
+            .push_back(ChannelSession { inbound, outbound });
+        MockWsHandle {
+            to_client,
+            from_client,
+        }
     }
 
-    /// Returns the number of connection attempts made by the realtime engine.
-    pub fn attempts(&self) -> usize {
-        self.attempts.load(Ordering::Acquire)
+    /// Returns every dialed WebSocket URL in order.
+    pub async fn dialed_urls(&self) -> Vec<Url> {
+        self.dialed_urls.lock().await.clone()
     }
 }
 
-impl WebSocketConnector for FakeWebSocketConnector {
+impl WebSocketConnector for MockWsConnector {
     fn connect(
         &self,
-        _url: url::Url,
-        _access_token: AccessToken,
-    ) -> BoxFuture<'static, Result<Box<dyn WebSocketSession>, RealtimeError>> {
+        url: Url,
+        _token: &AccessToken,
+    ) -> BoxFuture<'_, Result<Box<dyn WebSocketSession>, RealtimeError>> {
+        let dialed_urls = Arc::clone(&self.dialed_urls);
         let sessions = Arc::clone(&self.sessions);
-        let attempts = Arc::clone(&self.attempts);
         Box::pin(async move {
-            attempts.fetch_add(1, Ordering::AcqRel);
-            let session = sessions
-                .lock()
-                .await
-                .pop_front()
-                .ok_or(RealtimeError::Closed)?;
+            dialed_urls.lock().await.push(url);
+            let session = sessions.lock().await.pop_front().ok_or_else(|| {
+                RealtimeError::Transport("no mock WebSocket session queued".to_owned())
+            })?;
             Ok(Box::new(session) as Box<dyn WebSocketSession>)
         })
     }
