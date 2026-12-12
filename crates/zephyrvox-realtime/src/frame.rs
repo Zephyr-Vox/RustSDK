@@ -14,13 +14,11 @@ pub struct PresenceSetAck {
     pub command_id: CommandId,
 }
 
-/// Acknowledgement for `auth.update`.
+/// Internal acknowledgement for `auth.update`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AuthUpdateAck {
+pub(crate) struct AuthUpdateAck {
     /// Remaining access token lifetime in milliseconds for monotonic renewal scheduling.
-    pub access_expires_in_ms: i64,
-    /// Server Unix millisecond clock.
-    pub server_time: i64,
+    pub(crate) access_expires_in_ms: i64,
 }
 
 /// Acknowledgement for `voice.join` containing negotiated UDP transport credentials.
@@ -70,8 +68,6 @@ pub(crate) enum InboundFrame {
     ConnectionReady {
         control_connection_id: ControlConnectionId,
         access_expires_in_ms: i64,
-        #[allow(dead_code)]
-        server_time: i64,
     },
     SyncReplay {
         sync_id: u64,
@@ -213,14 +209,11 @@ pub(crate) fn decode_inbound_frame(text: &str) -> Result<InboundFrame, serde_jso
             struct Data {
                 control_connection_id: ControlConnectionId,
                 access_expires_in_ms: i64,
-                #[serde(default)]
-                server_time: i64,
             }
             let d: Data = serde_json::from_value(raw.data)?;
             Ok(InboundFrame::ConnectionReady {
                 control_connection_id: d.control_connection_id,
                 access_expires_in_ms: d.access_expires_in_ms,
-                server_time: d.server_time,
             })
         }
         "sync.replay" => {
@@ -343,13 +336,10 @@ pub(crate) fn parse_auth_update_ack(
     #[derive(Deserialize)]
     struct Wire {
         access_expires_in_ms: i64,
-        #[serde(default)]
-        server_time: i64,
     }
     let w: Wire = serde_json::from_value(data)?;
     Ok(AuthUpdateAck {
         access_expires_in_ms: w.access_expires_in_ms,
-        server_time: w.server_time,
     })
 }
 

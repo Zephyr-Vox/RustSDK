@@ -116,9 +116,9 @@ impl RealtimeConfig {
             self.liveness_timeout = Duration::from_millis(meta.liveness_timeout_ms);
         }
         if meta.ping_interval_ms > 0 {
-            // Ping slightly faster than half the liveness window.
-            self.client_ping_interval = Duration::from_millis(meta.ping_interval_ms)
-                .max(Duration::from_secs(5));
+            let max_ping = (self.liveness_timeout / 2).max(Duration::from_secs(1));
+            let requested = Duration::from_millis(meta.ping_interval_ms).max(Duration::from_secs(1));
+            self.client_ping_interval = requested.min(max_ping);
         }
         self
     }

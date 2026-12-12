@@ -10,10 +10,10 @@ use crate::{
     CloseReason, PresenceSetAck, RealtimeConfig, RealtimeError, RealtimeEvent, RealtimeProvider,
     StateStore, TokioTungsteniteConnector, VoiceAttachAck, VoiceJoinAck, VoiceLeaveAck,
     WebSocketConnector,
-    engine::{
-        EngineCommand, SharedEngineState, build_presence_cmd, build_voice_attach_cmd,
-        build_voice_join_cmd, build_voice_leave_cmd, decode_presence_ack, decode_voice_attach_ack,
-        decode_voice_join_ack, decode_voice_leave_ack, run_supervisor,
+    engine::{EngineCommand, SharedEngineState, SupervisorArgs, WsCommand, run_supervisor},
+    frame::{
+        parse_presence_set_ack, parse_voice_attach_ack, parse_voice_join_ack,
+        parse_voice_leave_ack,
     },
 };
 
@@ -76,16 +76,16 @@ impl ControlConnection {
             reconnect_notify: Notify::new(),
         });
 
-        runtime.spawn(run_supervisor(
+        runtime.spawn(run_supervisor(SupervisorArgs {
             card,
             config,
             connector,
             provider,
-            state_store.clone(),
-            Arc::clone(&shared),
+            state_store: state_store.clone(),
+            shared: Arc::clone(&shared),
             cmd_rx,
             event_tx,
-        ));
+        }));
 
         Ok((
             Self {
@@ -113,7 +113,7 @@ impl ControlConnection {
             .shared
             .control_id
             .read()
-            .expect("control_id lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Synchronously returns the last terminal [`CloseReason`], if the connection has stopped.
@@ -121,11 +121,11 @@ impl ControlConnection {
         self.shared
             .last_terminal
             .read()
-            .expect("last_terminal lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
-    /// Returns a clone of the shared [`StateStore`].
+    /// Returns a reference to the shared [`StateStore`].
     pub fn state_store(&self) -> &StateStore {
         &self.state_store
     }
@@ -137,8 +137,8 @@ impl ControlConnection {
 
     /// Updates the authenticated user's presence (`presence.set`).
     pub async fn set_presence(&self, presence: Presence) -> Result<PresenceSetAck, RealtimeError> {
-        let data = self.send_command(build_presence_cmd(presence)).await?;
-        decode_presence_ack(data)
+        let data = self.send_command(WsCommand::PresenceSet(presence)).await?;
+        parse_presence_set_ack(data).map_err(|err| RealtimeError::Protocol(err.to_string()))
     }
 
     /// Joins or moves into a voice channel via WS `voice.join`.
@@ -148,9 +148,12 @@ impl ControlConnection {
         force_new: bool,
     ) -> Result<VoiceJoinAck, RealtimeError> {
         let data = self
-            .send_command(build_voice_join_cmd(channel_id, force_new))
+            .send_command(WsCommand::VoiceJoin {
+                channel_id,
+                force_new,
+            })
             .await?;
-        decode_voice_join_ack(data)
+        parse_voice_join_ack(data).map_err(|err| RealtimeError::Protocol(err.to_string()))
     }
 
     /// Reclaims a detached UDP voice session after WS reconnect via WS `voice.attach`.
@@ -159,9 +162,9 @@ impl ControlConnection {
         voice_session_id: VoiceSessionId,
     ) -> Result<VoiceAttachAck, RealtimeError> {
         let data = self
-            .send_command(build_voice_attach_cmd(voice_session_id))
+            .send_command(WsCommand::VoiceAttach { voice_session_id })
             .await?;
-        decode_voice_attach_ack(data)
+        parse_voice_attach_ack(data).map_err(|err| RealtimeError::Protocol(err.to_string()))
     }
 
     /// Leaves the active voice session via WS `voice.leave`.
@@ -170,9 +173,9 @@ impl ControlConnection {
         voice_session_id: Option<VoiceSessionId>,
     ) -> Result<VoiceLeaveAck, RealtimeError> {
         let data = self
-            .send_command(build_voice_leave_cmd(voice_session_id))
+            .send_command(WsCommand::VoiceLeave { voice_session_id })
             .await?;
-        decode_voice_leave_ack(data)
+        parse_voice_leave_ack(data).map_err(|err| RealtimeError::Protocol(err.to_string()))
     }
 
     /// Sends a clean `1000 Normal` close and stops the supervisor (status -> `Disconnected`).
@@ -207,14 +210,19 @@ impl ControlConnection {
         }
     }
 
-    async fn send_command(
-        &self,
-        payload_fn: Box<dyn FnOnce(&str) -> String + Send>,
-    ) -> Result<serde_json::Value, RealtimeError> {
+    /// Fires a non-blocking shutdown request (safe from synchronous `Drop` hooks).
+    pub fn shutdown_now(&self) {
+        let _ = self.cmd_tx.try_send(EngineCommand::Disconnect {
+            shutdown: true,
+            ack: None,
+        });
+    }
+
+    async fn send_command(&self, command: WsCommand) -> Result<serde_json::Value, RealtimeError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(EngineCommand::SendCommand {
-                payload_fn,
+                command,
                 reply: tx,
             })
             .await

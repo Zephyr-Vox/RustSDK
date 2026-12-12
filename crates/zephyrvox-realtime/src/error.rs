@@ -39,6 +39,21 @@ pub enum RealtimeError {
         /// Diagnostic message.
         message: String,
     },
+    /// Supporting HTTP request (e.g. `GET /api/v1/state/snapshot`) returned an API error.
+    #[error("supporting HTTP request failed with HTTP {status}: {message}")]
+    HttpApi {
+        /// HTTP response status code.
+        status: u16,
+        /// Parsed semantic error code if present.
+        code: Option<ErrorCode>,
+        /// Parsed `Retry-After` delay if present.
+        retry_after: Option<Duration>,
+        /// Diagnostic message.
+        message: String,
+    },
+    /// Local credential store failed while loading or persisting tokens.
+    #[error("credential store error: {0}")]
+    CredentialStore(String),
     /// Server rejected a WebSocket command with `command.error`.
     #[error("{0}")]
     Command(#[from] Box<ProtocolError>),
@@ -68,11 +83,11 @@ pub enum RealtimeError {
 }
 
 impl RealtimeError {
-    /// Returns the semantic [`ErrorCode`] if this error came from a server error frame or upgrade rejection.
+    /// Returns the semantic [`ErrorCode`] if this error came from a server error frame or HTTP rejection.
     pub fn error_code(&self) -> Option<&ErrorCode> {
         match self {
             Self::Command(err) => Some(&err.code),
-            Self::UpgradeRejected { code, .. } => code.as_ref(),
+            Self::UpgradeRejected { code, .. } | Self::HttpApi { code, .. } => code.as_ref(),
             Self::AuthExpired(code) => code.as_ref(),
             _ => None,
         }
@@ -86,6 +101,10 @@ pub enum CloseReason {
     ClientDisconnected,
     /// Permanently shut down by caller.
     Shutdown,
+    /// Connection was replaced by a newer WebSocket carrying `?replaces=` (`4005`).
+    Replaced,
+    /// Server closed the connection cleanly with `1000 Normal`.
+    ServerClosed(String),
     /// Server revoked authentication (`auth.revoked` / `4002`).
     AuthRevoked(AuthRevokedReason),
     /// Credentials expired and refresh failed permanently.

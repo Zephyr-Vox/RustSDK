@@ -1,23 +1,24 @@
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex};
 
 use tokio::sync::watch;
-use zephyrvox_types::{
-    ClientState, Cursor, Geid, StateEvent, StateSnapshot, StateVersion, StreamEpoch,
-};
+use zephyrvox_types::{ClientState, Cursor, Geid, StateEvent, StateSnapshot, StateVersion, StreamEpoch};
 
-/// Long-lived, thread-safe client state store with zero-`.await` synchronous queries.
+struct StateStoreInner {
+    /// Single source of truth for reactive UI reads (`snapshot()` and `subscribe()`).
+    tx: watch::Sender<Option<Arc<ClientState>>>,
+    /// Serializes read-modify-write updates (`replace`, `apply_event`, `advance_sync_complete`, `clear`)
+    /// so `snapshot()` and `subscribe()` can never desync under concurrent mutations.
+    write_lock: Mutex<()>,
+}
+
+/// Persistent, long-lived state container shared across reconnects and GPUI render loops.
 ///
-/// Designed to be owned by the top-level `Client` across reconnects and explicit
-/// `disconnect()`/`connect()` cycles so GUI subscriptions (`watch::Receiver`)
-/// never become orphaned.
+/// Every read-only getter (`snapshot`, `cursor`, `stream_epoch`) is strictly synchronous
+/// and lock-free (`watch::Sender::borrow`), while incremental updates use `ClientState`'s
+/// per-collection copy-on-write structural sharing.
 #[derive(Clone)]
 pub struct StateStore {
     inner: Arc<StateStoreInner>,
-}
-
-struct StateStoreInner {
-    state: RwLock<Option<Arc<ClientState>>>,
-    tx: watch::Sender<Option<Arc<ClientState>>>,
 }
 
 impl Default for StateStore {
@@ -39,15 +40,15 @@ impl StateStore {
         let (tx, _) = watch::channel(None);
         Self {
             inner: Arc::new(StateStoreInner {
-                state: RwLock::new(None),
                 tx,
+                write_lock: Mutex::new(()),
             }),
         }
     }
 
     /// Synchronously returns the current immutable [`ClientState`] snapshot, if initialized.
     pub fn snapshot(&self) -> Option<Arc<ClientState>> {
-        self.inner.state.read().expect("state lock poisoned").clone()
+        self.inner.tx.borrow().clone()
     }
 
     /// Returns a long-lived `watch::Receiver` for reactive GUI updates.
@@ -67,11 +68,12 @@ impl StateStore {
 
     /// Atomically replaces the entire client state from an HTTP [`StateSnapshot`].
     pub fn replace(&self, snapshot: StateSnapshot) -> Arc<ClientState> {
+        let _guard = self
+            .inner
+            .write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let next = Arc::new(ClientState::from_snapshot(snapshot));
-        {
-            let mut guard = self.inner.state.write().expect("state lock poisoned");
-            *guard = Some(Arc::clone(&next));
-        }
         self.inner.tx.send_replace(Some(Arc::clone(&next)));
         next
     }
@@ -80,21 +82,21 @@ impl StateStore {
     ///
     /// Returns `true` if the event was newer than the current GEID and modified state.
     pub fn apply_event(&self, event: &StateEvent) -> bool {
-        let updated = {
-            let mut guard = self.inner.state.write().expect("state lock poisoned");
-            let Some(current) = guard.as_ref() else {
-                return false;
-            };
-            if event.geid <= current.geid {
-                return false;
-            }
-            let mut next = (**current).clone();
-            next.apply_event(event);
-            let arc = Arc::new(next);
-            *guard = Some(Arc::clone(&arc));
-            arc
+        let _guard = self
+            .inner
+            .write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current = self.inner.tx.borrow().clone();
+        let Some(current) = current else {
+            return false;
         };
-        self.inner.tx.send_replace(Some(updated));
+        if event.geid <= current.geid {
+            return false;
+        }
+        let mut next = (*current).clone();
+        next.apply_event(event);
+        self.inner.tx.send_replace(Some(Arc::new(next)));
         true
     }
 
@@ -106,26 +108,27 @@ impl StateStore {
         geid: Geid,
         state_version: StateVersion,
     ) {
-        let updated = {
-            let mut guard = self.inner.state.write().expect("state lock poisoned");
-            let Some(current) = guard.as_ref() else {
-                return;
-            };
-            let mut next = (**current).clone();
-            next.advance_sync_complete(cursor, stream_epoch, geid, state_version);
-            let arc = Arc::new(next);
-            *guard = Some(Arc::clone(&arc));
-            arc
+        let _guard = self
+            .inner
+            .write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current = self.inner.tx.borrow().clone();
+        let Some(current) = current else {
+            return;
         };
-        self.inner.tx.send_replace(Some(updated));
+        let mut next = (*current).clone();
+        next.advance_sync_complete(cursor, stream_epoch, geid, state_version);
+        self.inner.tx.send_replace(Some(Arc::new(next)));
     }
 
     /// Clears all state (e.g., on logout or account switch).
     pub fn clear(&self) {
-        {
-            let mut guard = self.inner.state.write().expect("state lock poisoned");
-            *guard = None;
-        }
+        let _guard = self
+            .inner
+            .write_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.inner.tx.send_replace(None);
     }
 }
