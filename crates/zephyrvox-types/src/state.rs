@@ -3,19 +3,37 @@ use std::{collections::BTreeMap, sync::Arc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::{
-    ActivityPrivacy, ChannelMode, CommandId, ControlConnectionId, Cursor, EntityVersion, Etag,
-    Geid, ModerationEpoch, MuteKind, Permission, PresenceStatus, RoleKey, Scope, ServerInfo,
-    Snowflake, StateVersion, StreamEpoch, Visibility, VoiceAuthorityGeneration,
+    ActivityPrivacy, ActivityType, ChannelMode, CommandId, ControlConnectionId, Cursor,
+    EntityVersion, Etag, Geid, ModerationEpoch, MuteKind, Permission, PresenceStatus, RoleKey,
+    Scope, ServerInfo, Snowflake, StateVersion, StreamEpoch, Visibility, VoiceAuthorityGeneration,
     VoiceAuthorityReason, VoiceSessionId,
 };
 
 /// Optional user activity attached to [`Presence`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PresenceActivity {
+    /// Activity category (`playing` or `listening`).
+    #[serde(rename = "type")]
+    pub activity_type: ActivityType,
     /// Display name of the activity.
     pub name: String,
     /// Activity visibility (`public` or `private`).
     pub privacy: ActivityPrivacy,
+}
+
+impl PresenceActivity {
+    /// Constructs a [`PresenceActivity`].
+    pub fn new(
+        activity_type: ActivityType,
+        name: impl Into<String>,
+        privacy: ActivityPrivacy,
+    ) -> Self {
+        Self {
+            activity_type,
+            name: name.into(),
+            privacy,
+        }
+    }
 }
 
 /// User availability and optional activity.
@@ -60,12 +78,14 @@ impl Presence {
         }
     }
 
-    /// Attaches an activity to this presence.
-    pub fn with_activity(mut self, name: impl Into<String>, privacy: ActivityPrivacy) -> Self {
-        self.activity = Some(PresenceActivity {
-            name: name.into(),
-            privacy,
-        });
+    /// Attaches an activity (`playing` or `listening`) to this presence.
+    pub fn with_activity(
+        mut self,
+        activity_type: ActivityType,
+        name: impl Into<String>,
+        privacy: ActivityPrivacy,
+    ) -> Self {
+        self.activity = Some(PresenceActivity::new(activity_type, name, privacy));
         self
     }
 }

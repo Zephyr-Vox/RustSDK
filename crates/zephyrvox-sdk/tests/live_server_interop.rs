@@ -19,14 +19,14 @@ use std::{
 
 use tokio::{sync::watch, time::timeout};
 use zephyrvox_sdk::{
-    AccessPrincipal, ActivateRequest, AuthRevokedReason, ChangePasswordRequest, ChannelAccessGrant,
-    ChannelMode, Client, ClientConfig, ClientEvent, CloseReason, ConnectionStatus,
-    CreateBindingRequest, CreateChannelRequest, CreateGroupRequest, CreateInviteRequest,
-    CreateMuteRequest, CreateRoleRequest, ErrorCode, Fingerprint, ListBindingsQuery,
-    ListChannelsQuery, ListMutesQuery, MuteKind, OutboundMedia, PageQuery, Presence,
-    PresenceStatus, RegisterRequest, RegistrationMode, RoleKey, Scope, ServerCard, StreamTypeId,
-    UpdateGroupRequest, UpdateMuteRequest, UpdateProfileRequest, UpdateRoleRequest, UploadProgress,
-    Visibility, VoiceJoinOptions, VoiceStatus,
+    AccessPrincipal, ActivateRequest, ActivityPrivacy, ActivityType, AuthRevokedReason,
+    ChangePasswordRequest, ChannelAccessGrant, ChannelMode, Client, ClientConfig, ClientEvent,
+    CloseReason, ConnectionStatus, CreateBindingRequest, CreateChannelRequest, CreateGroupRequest,
+    CreateInviteRequest, CreateMuteRequest, CreateRoleRequest, ErrorCode, Fingerprint,
+    ListBindingsQuery, ListChannelsQuery, ListMutesQuery, MuteKind, OutboundMedia, PageQuery,
+    Presence, PresenceActivity, PresenceStatus, RegisterRequest, RegistrationMode, RoleKey, Scope,
+    ServerCard, StreamTypeId, UpdateGroupRequest, UpdateMuteRequest, UpdateProfileRequest,
+    UpdateRoleRequest, UploadProgress, Visibility, VoiceJoinOptions, VoiceStatus,
 };
 
 const WAIT: Duration = Duration::from_secs(8);
@@ -101,10 +101,10 @@ level = "info"
 path = "{log}"
 archive_keep = 1
 "#,
-        db = db_path.display(),
-        tls = tls_path.display(),
-        obj = obj_path.display(),
-        log = log_path.display(),
+        db = db_path.to_string_lossy().replace('\\', "/"),
+        tls = tls_path.to_string_lossy().replace('\\', "/"),
+        obj = obj_path.to_string_lossy().replace('\\', "/"),
+        log = log_path.to_string_lossy().replace('\\', "/"),
     );
     fs::write(&config_path, toml).expect("write zephyr.toml");
 
@@ -305,6 +305,79 @@ async fn live_community_server_full_protocol_v1_interoperability() {
             );
         }
     }
+
+    // 4b. Enum (`playing` / `listening`) `presence.set` round-trip and invalid-type rejection on live CommunityServer!
+    owner
+        .set_presence(Presence::online().with_activity(
+            ActivityType::Playing,
+            "Elden Ring",
+            ActivityPrivacy::Public,
+        ))
+        .await
+        .unwrap();
+    timeout(WAIT, async {
+        loop {
+            match peer_events.recv().await {
+                Some(ClientEvent::State(se)) => {
+                    if let zephyrvox_sdk::StateEventKind::PresenceUpdated(p) = se.kind
+                        && p.id == owner_id
+                    {
+                        assert_eq!(p.presence.status, PresenceStatus::Online);
+                        assert_eq!(
+                            p.presence.activity,
+                            Some(PresenceActivity::new(
+                                ActivityType::Playing,
+                                "Elden Ring",
+                                ActivityPrivacy::Public,
+                            ))
+                        );
+                        break;
+                    }
+                }
+                Some(_) => {}
+                None => panic!("peer events closed waiting for owner presence"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        peer.snapshot()
+            .unwrap()
+            .users
+            .get(&owner_id)
+            .unwrap()
+            .presence
+            .activity,
+        Some(PresenceActivity::new(
+            ActivityType::Playing,
+            "Elden Ring",
+            ActivityPrivacy::Public,
+        ))
+    );
+
+    owner
+        .set_presence(Presence::online().with_activity(
+            ActivityType::Listening,
+            "Dreamers",
+            ActivityPrivacy::Private,
+        ))
+        .await
+        .unwrap();
+
+    let invalid_type_err = owner
+        .set_presence(Presence::online().with_activity(
+            ActivityType::Unknown("streaming".to_owned()),
+            "ForbiddenType",
+            ActivityPrivacy::Public,
+        ))
+        .await
+        .expect_err("server must reject non-enum activity types");
+    assert!(
+        matches!(invalid_type_err, zephyrvox_sdk::SdkError::Realtime(_)),
+        "unexpected error variant: {invalid_type_err:?}"
+    );
+    owner.set_presence(Presence::online()).await.unwrap();
 
     // 5. Compile-time ETag CRUD + 412 precondition check + Private parent/channel
     //    atomic WithParent access grant -> triggers Live in-place resync on peer!

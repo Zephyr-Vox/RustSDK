@@ -18,9 +18,9 @@ mod secrets;
 mod state;
 
 pub use enums::{
-    AccessPrincipal, ActivityPrivacy, AuthRevokedReason, ChannelMode, CongestionLevel,
-    ConnectionStatus, MuteKind, Permission, PresenceStatus, RegistrationMode, Scope, Visibility,
-    VoiceAuthorityReason, VoiceJoinAction, VoiceRevocationReason, VoiceStatus,
+    AccessPrincipal, ActivityPrivacy, ActivityType, AuthRevokedReason, ChannelMode,
+    CongestionLevel, ConnectionStatus, MuteKind, Permission, PresenceStatus, RegistrationMode,
+    Scope, Visibility, VoiceAuthorityReason, VoiceJoinAction, VoiceRevocationReason, VoiceStatus,
 };
 pub use error_code::{ErrorCode, ProtocolError};
 pub use ids::{

@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
 use zephyrvox_types::{
-    AccessPrincipal, ActiveMute, ActivityPrivacy, AuthRevokedReason, Channel, ChannelMode,
-    ClientState, CongestionLevel, ControlConnectionId, Cursor, EntityVersion, ErrorCode, Etag,
-    Geid, Group, Metadata, MuteKind, Permission, Presence, PresenceStatus, RegistrationMode, Role,
-    RoleKey, Scope, SelfState, ServerInfo, Snowflake, StateEvent, StateEventKind, StateSnapshot,
-    StateVersion, StreamEpoch, StreamTypeId, UserPresence, Visibility, VoiceAuthority,
-    VoiceAuthorityGeneration, VoiceAuthorityReason, VoiceAuthorityState, VoiceMembership,
-    VoiceSessionId,
+    AccessPrincipal, ActiveMute, ActivityPrivacy, ActivityType, AuthRevokedReason, Channel,
+    ChannelMode, ClientState, CongestionLevel, ControlConnectionId, Cursor, EntityVersion,
+    ErrorCode, Etag, Geid, Group, Metadata, MuteKind, Permission, Presence, PresenceStatus,
+    RegistrationMode, Role, RoleKey, Scope, SelfState, ServerInfo, Snowflake, StateEvent,
+    StateEventKind, StateSnapshot, StateVersion, StreamEpoch, StreamTypeId, UserPresence,
+    Visibility, VoiceAuthority, VoiceAuthorityGeneration, VoiceAuthorityReason,
+    VoiceAuthorityState, VoiceMembership, VoiceSessionId,
 };
 
 #[test]
@@ -194,7 +194,11 @@ fn client_state_structural_sharing_permissions_and_cascades() {
                     id: uid,
                     nickname: "Alice".to_owned(),
                     avatar: None,
-                    presence: Presence::online().with_activity("Coding", ActivityPrivacy::Public),
+                    presence: Presence::online().with_activity(
+                        ActivityType::Playing,
+                        "Coding",
+                        ActivityPrivacy::Public,
+                    ),
                 },
                 UserPresence {
                     id: other_uid,
@@ -307,4 +311,51 @@ fn client_state_structural_sharing_permissions_and_cascades() {
     ));
     state.apply_event(&auth_ev);
     assert!(state.self_state.voice_authority.is_none());
+}
+
+#[test]
+fn presence_activity_enum_round_trips_and_preserves_unknown_type() {
+    let playing = Presence::online().with_activity(
+        ActivityType::Playing,
+        "Elden Ring",
+        ActivityPrivacy::Public,
+    );
+    let json = serde_json::to_value(&playing).expect("serialize playing presence");
+    assert_eq!(json["activity"]["type"], "playing");
+    assert_eq!(json["activity"]["name"], "Elden Ring");
+    assert_eq!(json["activity"]["privacy"], "public");
+
+    let decoded: Presence = serde_json::from_value(json).expect("deserialize playing presence");
+    assert_eq!(decoded, playing);
+
+    let listening = Presence::online().with_activity(
+        ActivityType::Listening,
+        "Dreamers",
+        ActivityPrivacy::Private,
+    );
+    let listening_json = serde_json::to_value(&listening).expect("serialize listening presence");
+    assert_eq!(listening_json["activity"]["type"], "listening");
+    assert_eq!(
+        serde_json::from_value::<Presence>(listening_json).expect("deserialize listening"),
+        listening
+    );
+
+    let unknown_json = serde_json::json!({
+        "status": "online",
+        "activity": {
+            "type": "custom",
+            "name": "AFK Soon",
+            "privacy": "private"
+        }
+    });
+    let unknown: Presence =
+        serde_json::from_value(unknown_json).expect("deserialize unknown activity type");
+    assert_eq!(
+        unknown,
+        Presence::online().with_activity(
+            ActivityType::Unknown("custom".to_owned()),
+            "AFK Soon",
+            ActivityPrivacy::Private
+        )
+    );
 }

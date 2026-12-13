@@ -167,6 +167,16 @@ string_enum! {
 }
 
 string_enum! {
+    /// Category of a user's presence activity.
+    pub enum ActivityType {
+        /// Playing an identified game.
+        Playing => "playing",
+        /// Listening to audio or music.
+        Listening => "listening",
+    }
+}
+
+string_enum! {
     /// Operating mode of a channel.
     pub enum ChannelMode {
         /// Text channel.
