@@ -79,7 +79,7 @@ pub(crate) enum WsCommand {
         voice_session_id: VoiceSessionId,
     },
     VoiceLeave {
-        voice_session_id: Option<VoiceSessionId>,
+        voice_session_id: VoiceSessionId,
     },
     VoiceStateSet {
         self_muted: bool,

@@ -210,18 +210,13 @@ pub(crate) fn encode_voice_attach(request_id: &str, voice_session_id: VoiceSessi
     .to_string()
 }
 
-pub(crate) fn encode_voice_leave(
-    request_id: &str,
-    voice_session_id: Option<VoiceSessionId>,
-) -> String {
-    let data = match voice_session_id {
-        Some(id) => serde_json::json!({ "voice_session_id": id }),
-        None => serde_json::json!({}),
-    };
+pub(crate) fn encode_voice_leave(request_id: &str, voice_session_id: VoiceSessionId) -> String {
     serde_json::json!({
         "type": "voice.leave",
         "request_id": request_id,
-        "data": data
+        "data": {
+            "voice_session_id": voice_session_id,
+        }
     })
     .to_string()
 }

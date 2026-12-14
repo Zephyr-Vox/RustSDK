@@ -22,6 +22,10 @@ use crate::{DecodedS2C, PacketCodec, VoiceSessionConfig, replay::ReplayWindow};
 /// Windows `WSAEMSGSIZE` errors) and are dropped by length check.
 const UDP_RECV_BUF_SIZE: usize = 2048;
 
+/// Upper bound on automatic socket migrations triggered by consecutive UDP I/O errors
+/// before terminating as [`VoiceStatus::Unreachable`].
+const MAX_CONSECUTIVE_MIGRATIONS: u8 = 3;
+
 pub(crate) struct WorkerChannels {
     pub(crate) outbound_rx: mpsc::Receiver<OutboundMedia>,
     pub(crate) migrate_notify: Arc<Notify>,
@@ -62,6 +66,7 @@ struct WorkerState {
     send_buf: [u8; UDP_MAX_PACKET_SIZE],
     phase_started: Instant,
     fast_ping_attempts: u8,
+    consecutive_migrations: u8,
     last_ping_sent: Instant,
     last_downlink: Instant,
     path_challenge_answered: bool,
@@ -89,6 +94,7 @@ impl WorkerState {
             send_buf: [0_u8; UDP_MAX_PACKET_SIZE],
             phase_started: now,
             fast_ping_attempts: 0,
+            consecutive_migrations: 0,
             last_ping_sent: now,
             last_downlink: now,
             path_challenge_answered: false,
@@ -124,6 +130,9 @@ impl WorkerState {
                 }
 
                 _ = self.ch.migrate_notify.notified() => {
+                    // Explicit external network change gets a fresh validation window & retry budget.
+                    self.consecutive_migrations = 0;
+                    self.phase_started = Instant::now();
                     if self.begin_migration().await.is_err() {
                         self.terminate(VoiceStatus::Unreachable);
                         return;
@@ -387,10 +396,22 @@ impl WorkerState {
     }
 
     async fn begin_migration(&mut self) -> Result<(), std::io::Error> {
+        if self.consecutive_migrations >= MAX_CONSECUTIVE_MIGRATIONS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "UDP migration retry budget exhausted",
+            ));
+        }
         let fresh = bind_connected_udp(self.config.remote_addr).await?;
         self.socket = fresh;
         let now = Instant::now();
-        self.phase_started = now;
+        self.consecutive_migrations = self.consecutive_migrations.saturating_add(1);
+        // Only start a fresh validation window when migrating out of a live `Active` path.
+        // Preserving `phase_started` during `Connecting`/`ValidatingPath`/`Migrating` guarantees
+        // persistent socket errors (e.g. macOS EPERM/EHOSTUNREACH) cannot loop past `validation_timeout`.
+        if self.metrics.status == VoiceStatus::Active {
+            self.phase_started = now;
+        }
         self.fast_ping_attempts = 0;
         self.last_ping_sent = now;
         self.path_challenge_answered = false;
@@ -420,6 +441,9 @@ impl WorkerState {
     }
 
     fn set_status(&mut self, status: VoiceStatus) {
+        if status == VoiceStatus::Active {
+            self.consecutive_migrations = 0;
+        }
         self.metrics.status = status;
         let _ = self.ch.status_tx.send_if_modified(|current| {
             if *current == status {
@@ -520,4 +544,63 @@ fn is_oversized_udp_error(err: &std::io::Error) -> bool {
         let _ = err;
     }
     false
+}
+
+#[cfg(test)]
+mod migration_budget_tests {
+    use super::*;
+    use zephyrvox_types::VoiceSessionId;
+
+    #[tokio::test]
+    async fn consecutive_error_migrations_are_bounded_and_preserve_initial_phase_start() {
+        let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote = sink.local_addr().unwrap();
+        let socket = bind_connected_udp(remote).await.unwrap();
+        let sid = VoiceSessionId::parse_hex("cccccccccccccccccccccccccccccccc").unwrap();
+        let cfg = VoiceSessionConfig::new(remote, sid, Snowflake::new(1).unwrap(), None, 0);
+        let (_outbound_tx, outbound_rx) = mpsc::channel(4);
+        let (_close_tx, close_rx) = watch::channel(false);
+        let (closed_tx, _closed_rx) = watch::channel(false);
+        let (inbound_tx, _) = broadcast::channel(4);
+        let (status_tx, _status_rx) = watch::channel(VoiceStatus::Connecting);
+        let (metrics_tx, _metrics_rx) = watch::channel(VoiceTransportMetrics::default());
+        let (active_streams_tx, _active_streams_rx) = watch::channel(ActiveVoiceStreams::default());
+        let ch = WorkerChannels {
+            outbound_rx,
+            migrate_notify: Arc::new(Notify::new()),
+            close_rx,
+            closed_tx,
+            inbound_tx,
+            status_tx,
+            metrics_tx,
+            active_streams_tx,
+        };
+        let mut state = WorkerState::new(cfg, socket, ch);
+        let initial_phase_started = state.phase_started;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        for _ in 0..MAX_CONSECUTIVE_MIGRATIONS {
+            state
+                .begin_migration()
+                .await
+                .expect("migration within retry budget should succeed");
+            assert_eq!(
+                state.phase_started, initial_phase_started,
+                "migration while not Active must not reset validation_timeout deadline"
+            );
+        }
+        assert!(
+            state.begin_migration().await.is_err(),
+            "exceeding MAX_CONSECUTIVE_MIGRATIONS must fail and terminate as Unreachable"
+        );
+
+        // Reaching Active resets the consecutive migration budget and allows a fresh Active -> Migrating window.
+        state.set_status(VoiceStatus::Active);
+        assert_eq!(state.consecutive_migrations, 0);
+        state
+            .begin_migration()
+            .await
+            .expect("Active -> Migrating must succeed with reset budget");
+        assert!(state.phase_started > initial_phase_started);
+    }
 }

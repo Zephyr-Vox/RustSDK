@@ -157,7 +157,8 @@ impl VoiceSession {
     }
 
     /// Awaits until the bidirectional UDP path is confirmed ([`VoiceStatus::Active`]),
-    /// returning immediately with [`VoiceError::Closed`] if superseded or terminated.
+    /// returning [`VoiceError::Unreachable`] if UDP path validation fails or
+    /// [`VoiceError::Closed`] if superseded or closed.
     pub async fn wait_until_active(&self) -> Result<(), VoiceError> {
         let mut status_rx = self.subscribe_status();
         let mut gen_rx = self.generation_rx.clone();
@@ -168,7 +169,8 @@ impl VoiceSession {
             }
             match *status_rx.borrow() {
                 VoiceStatus::Active => return Ok(()),
-                VoiceStatus::Closed | VoiceStatus::Unreachable | VoiceStatus::Revoked(_) => {
+                VoiceStatus::Unreachable => return Err(VoiceError::Unreachable),
+                VoiceStatus::Closed | VoiceStatus::Revoked(_) => {
                     return Err(VoiceError::Closed);
                 }
                 VoiceStatus::Connecting

@@ -191,7 +191,7 @@ impl ControlConnection {
     /// Leaves the active voice session via WS `voice.leave`.
     pub async fn voice_leave(
         &self,
-        voice_session_id: Option<VoiceSessionId>,
+        voice_session_id: VoiceSessionId,
     ) -> Result<VoiceLeaveAck, RealtimeError> {
         let data = self
             .send_command(WsCommand::VoiceLeave { voice_session_id })

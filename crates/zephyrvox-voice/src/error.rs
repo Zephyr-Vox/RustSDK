@@ -66,4 +66,7 @@ pub enum VoiceError {
     /// Voice session has already closed or been revoked.
     #[error("voice session is closed")]
     Closed,
+    /// UDP voice endpoint could not be reached or failed bidirectional path validation.
+    #[error("UDP voice path is unreachable")]
+    Unreachable,
 }

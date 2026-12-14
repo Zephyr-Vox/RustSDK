@@ -1,5 +1,5 @@
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex as StdMutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -12,7 +12,7 @@ use tokio::{
     net::lookup_host,
     sync::{Mutex as AsyncMutex, mpsc, watch},
     task::JoinHandle,
-    time::sleep,
+    time::{sleep, timeout},
 };
 use zephyrvox_http::{
     ActivateRequest, ApiClient, ChangePasswordRequest, LoginRequest, LoginResult, RegisterRequest,
@@ -27,13 +27,21 @@ use zephyrvox_types::{
     Presence, Snowflake, StateEventKind, VoiceAuthorityReason, VoiceJoinAction,
     VoiceRevocationReason, VoiceSessionId, VoiceStatus,
 };
-use zephyrvox_voice::{SessionKey, VoiceSession as RawVoiceSession, VoiceSessionConfig};
+use zephyrvox_voice::{SessionKey, VoiceError, VoiceSession as RawVoiceSession, VoiceSessionConfig};
 use zephyrvox_wire::{ServerCard, WsCloseCode};
 
 use crate::{
     ClientConfig, ClientEvent, EventStream, SdkError, VoiceEvent, VoiceJoinOptions, VoiceSession,
     provider::HttpRealtimeProvider,
 };
+
+const UNREACHABLE_LEAVE_TIMEOUT: Duration = Duration::from_secs(3);
+
+enum UdpTerminalKind {
+    Revoked(VoiceRevocationReason),
+    Unreachable,
+    Closed,
+}
 
 struct ActiveConnection {
     generation: u64,
@@ -345,19 +353,34 @@ impl ClientInner {
             match initial_status {
                 VoiceStatus::Revoked(reason) => {
                     inner
-                        .handle_udp_terminal(my_gen, channel_id, sid, Some(reason))
+                        .handle_udp_terminal(
+                            my_gen,
+                            channel_id,
+                            sid,
+                            UdpTerminalKind::Revoked(reason),
+                        )
                         .await;
                     return;
                 }
-                VoiceStatus::Unreachable | VoiceStatus::Closed => {
-                    inner.handle_udp_terminal(my_gen, channel_id, sid, None).await;
+                VoiceStatus::Unreachable => {
+                    inner
+                        .handle_udp_terminal(my_gen, channel_id, sid, UdpTerminalKind::Unreachable)
+                        .await;
+                    return;
+                }
+                VoiceStatus::Closed => {
+                    inner
+                        .handle_udp_terminal(my_gen, channel_id, sid, UdpTerminalKind::Closed)
+                        .await;
                     return;
                 }
                 _ => {}
             }
 
+            let mut streams_open = true;
             loop {
                 tokio::select! {
+                    biased;
                     res = status_rx.changed() => {
                         if res.is_err() || inner.current_voice_generation() != my_gen {
                             return;
@@ -371,19 +394,51 @@ impl ClientInner {
 
                         match status {
                             VoiceStatus::Revoked(reason) => {
-                                inner.handle_udp_terminal(my_gen, channel_id, sid, Some(reason)).await;
+                                inner
+                                    .handle_udp_terminal(
+                                        my_gen,
+                                        channel_id,
+                                        sid,
+                                        UdpTerminalKind::Revoked(reason),
+                                    )
+                                    .await;
                                 return;
                             }
-                            VoiceStatus::Unreachable | VoiceStatus::Closed => {
-                                inner.handle_udp_terminal(my_gen, channel_id, sid, None).await;
+                            VoiceStatus::Unreachable => {
+                                inner
+                                    .handle_udp_terminal(
+                                        my_gen,
+                                        channel_id,
+                                        sid,
+                                        UdpTerminalKind::Unreachable,
+                                    )
+                                    .await;
+                                return;
+                            }
+                            VoiceStatus::Closed => {
+                                inner
+                                    .handle_udp_terminal(
+                                        my_gen,
+                                        channel_id,
+                                        sid,
+                                        UdpTerminalKind::Closed,
+                                    )
+                                    .await;
                                 return;
                             }
                             _ => {}
                         }
                     }
-                    res = streams_rx.changed() => {
-                        if res.is_err() || inner.current_voice_generation() != my_gen {
+                    res = streams_rx.changed(), if streams_open => {
+                        if inner.current_voice_generation() != my_gen {
                             return;
+                        }
+                        if res.is_err() {
+                            // Keep looping so `status_rx` always drains the worker's final
+                            // terminal status (`Unreachable` / `Revoked` / `Closed`) even when
+                            // both watch senders drop together on worker exit.
+                            streams_open = false;
+                            continue;
                         }
                         let streams = streams_rx.borrow_and_update().clone();
                         inner.set_active_streams(streams);
@@ -402,7 +457,7 @@ impl ClientInner {
         my_gen: u64,
         channel_id: Snowflake,
         session_id: VoiceSessionId,
-        revoked: Option<VoiceRevocationReason>,
+        kind: UdpTerminalKind,
     ) {
         let cleared = {
             let mut slot = self.voice_slot.write().unwrap_or_else(|e| e.into_inner());
@@ -420,17 +475,36 @@ impl ClientInner {
             return;
         }
         self.set_active_streams(ActiveVoiceStreams::default());
-        if let Some(reason) = revoked {
-            let authority_reason = map_udp_revocation_reason(reason);
-            let hard_revoke = !matches!(reason, VoiceRevocationReason::Expired);
-            if hard_revoke {
-                *self.voice_intent.write().unwrap_or_else(|e| e.into_inner()) = None;
+        match kind {
+            UdpTerminalKind::Revoked(reason) => {
+                let authority_reason = map_udp_revocation_reason(reason);
+                let hard_revoke = !matches!(reason, VoiceRevocationReason::Expired);
+                if hard_revoke {
+                    *self.voice_intent.write().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+                self.emit_event(ClientEvent::Voice(VoiceEvent::Revoked {
+                    channel_id,
+                    session_id,
+                    reason: authority_reason,
+                }));
             }
-            self.emit_event(ClientEvent::Voice(VoiceEvent::Revoked {
-                channel_id,
-                session_id,
-                reason: authority_reason,
-            }));
+            UdpTerminalKind::Unreachable => {
+                {
+                    let mut intent = self.voice_intent.write().unwrap_or_else(|e| e.into_inner());
+                    if *intent == Some(channel_id) {
+                        *intent = None;
+                    }
+                }
+                self.emit_event(ClientEvent::Error(SdkError::Voice(VoiceError::Unreachable)));
+                self.emit_event(ClientEvent::Voice(VoiceEvent::Left {
+                    channel_id,
+                    session_id,
+                }));
+                if let Ok(conn) = self.require_connection() {
+                    let _ = timeout(UNREACHABLE_LEAVE_TIMEOUT, conn.voice_leave(session_id)).await;
+                }
+            }
+            UdpTerminalKind::Closed => {}
         }
     }
 
@@ -497,12 +571,12 @@ impl ClientInner {
         // Validate key and resolve UDP endpoint BEFORE stopping any existing working session!
         let prep_result = async {
             let key = decode_voice_key(ack.encrypted, ack.key_b64.as_ref())?;
-            let remote_addr = resolve_udp_endpoint(
-                &runtime,
+            let endpoint_host = effective_voice_endpoint_host(
                 &meta.voice.endpoint.host,
-                meta.voice.endpoint.port,
-            )
-            .await?;
+                self.config.server_card.host(),
+            );
+            let remote_addr =
+                resolve_udp_endpoint(&runtime, endpoint_host, meta.voice.endpoint.port).await?;
             let mut voice_cfg = VoiceSessionConfig::new(
                 remote_addr,
                 ack.voice_session_id,
@@ -523,7 +597,7 @@ impl ClientInner {
             Ok(cfg) => cfg,
             Err(err) => {
                 // Best-effort cleanup of the newly created server-side voice session.
-                let _ = conn.voice_leave(Some(ack.voice_session_id)).await;
+                let _ = conn.voice_leave(ack.voice_session_id).await;
                 return Err(err);
             }
         };
@@ -531,7 +605,7 @@ impl ClientInner {
         let raw = match RawVoiceSession::start(voice_cfg).await {
             Ok(raw) => raw,
             Err(err) => {
-                let _ = conn.voice_leave(Some(ack.voice_session_id)).await;
+                let _ = conn.voice_leave(ack.voice_session_id).await;
                 return Err(SdkError::Voice(err));
             }
         };
@@ -1251,17 +1325,54 @@ impl Client {
         self.inner().ensure_not_shutdown()?;
         let prev = self.inner().clear_voice_and_intent().await;
 
-        let conn = self.inner().require_connection().ok();
-        if let Some(conn) = conn {
-            let sid = prev.as_ref().map(VoiceSession::session_id);
-            let _ = conn.voice_leave(sid).await;
+        let local_control_id = self.control_connection_id();
+        let local_device_id = self.inner().config.device_id.as_str();
+        let authority_fallback = self.inner().state_store.snapshot().and_then(|snap| {
+            let auth = snap.self_state.voice_authority.as_ref()?;
+            let owned_locally = if auth.is_detached() {
+                !local_device_id.is_empty() && auth.device_id == local_device_id
+            } else {
+                local_control_id.is_some_and(|cid| auth.control_connection_id() == Some(cid))
+                    || (!local_device_id.is_empty() && auth.device_id == local_device_id)
+            };
+            owned_locally.then_some((auth.channel_id, auth.voice_session_id))
+        });
+
+        let target = prev
+            .as_ref()
+            .map(|session| (session.channel_id(), session.session_id()))
+            .or(authority_fallback);
+
+        let Some((channel_id, session_id)) = target else {
+            return Ok(());
+        };
+
+        let mut leave_err: Option<SdkError> = None;
+        if let Ok(conn) = self.inner().require_connection()
+            && let Err(err) = conn.voice_leave(session_id).await
+        {
+            let benign = matches!(
+                err,
+                RealtimeError::Disconnected { .. } | RealtimeError::Closed
+            ) || matches!(
+                err.error_code(),
+                Some(ErrorCode::VoiceSessionStale | ErrorCode::VoiceSessionRevoked)
+            );
+            if !benign {
+                leave_err = Some(SdkError::Realtime(err));
+            }
         }
-        if let Some(session) = prev {
+
+        if prev.is_some() || leave_err.is_none() {
             self.inner()
                 .emit_event(ClientEvent::Voice(VoiceEvent::Left {
-                    channel_id: session.channel_id(),
-                    session_id: session.session_id(),
+                    channel_id,
+                    session_id,
                 }));
+        }
+
+        if let Some(err) = leave_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -1458,6 +1569,29 @@ fn decode_voice_key(
     Ok(Some(SessionKey::from_bytes(raw_key)))
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Selects the UDP voice host to dial from server metadata and the authenticated [`ServerCard`].
+///
+/// When a remote server advertises a loopback endpoint (e.g. default `advertised_host = "localhost"`
+/// on a LAN host) while the client reached the server via a non-loopback `ServerCard` host,
+/// falls back to the authenticated `ServerCard` host because loopback can never reach a remote peer.
+fn effective_voice_endpoint_host<'a>(advertised_host: &'a str, card_host: &'a str) -> &'a str {
+    let advertised = advertised_host.trim();
+    let card = card_host.trim();
+    if is_loopback_host(advertised) && !card.is_empty() && !is_loopback_host(card) {
+        card
+    } else {
+        advertised
+    }
+}
+
 async fn resolve_udp_endpoint(
     runtime: &tokio::runtime::Handle,
     host: &str,
@@ -1466,8 +1600,15 @@ async fn resolve_udp_endpoint(
     let host_owned = host.to_owned();
     let addr = runtime
         .spawn(async move {
-            let mut addrs = lookup_host((host_owned.as_str(), port)).await?;
-            Ok::<Option<SocketAddr>, std::io::Error>(addrs.next())
+            let addrs: Vec<SocketAddr> = lookup_host((host_owned.as_str(), port)).await?.collect();
+            // Prefer IPv4 when a hostname (such as `localhost` on macOS) resolves to both
+            // IPv6 and IPv4, matching typical IPv4 wildcard (`0.0.0.0`) UDP listeners.
+            let picked = addrs
+                .iter()
+                .copied()
+                .find(SocketAddr::is_ipv4)
+                .or_else(|| addrs.into_iter().next());
+            Ok::<Option<SocketAddr>, std::io::Error>(picked)
         })
         .await
         .map_err(|err| {
@@ -1528,5 +1669,64 @@ fn map_udp_revocation_reason(reason: VoiceRevocationReason) -> VoiceAuthorityRea
         VoiceRevocationReason::ChannelDeleted => VoiceAuthorityReason::ChannelDeleted,
         VoiceRevocationReason::AccessLost => VoiceAuthorityReason::ChannelAccessLost,
         VoiceRevocationReason::Unknown(b) => VoiceAuthorityReason::Unknown(format!("udp_{b}")),
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn loopback_advertised_host_falls_back_to_remote_server_card_host() {
+        assert_eq!(
+            effective_voice_endpoint_host("localhost", "192.168.1.50"),
+            "192.168.1.50"
+        );
+        assert_eq!(
+            effective_voice_endpoint_host("LOCALHOST", "voice.lan.example"),
+            "voice.lan.example"
+        );
+        assert_eq!(
+            effective_voice_endpoint_host("127.0.0.1", "192.168.1.50"),
+            "192.168.1.50"
+        );
+        assert_eq!(
+            effective_voice_endpoint_host("::1", "192.168.1.50"),
+            "192.168.1.50"
+        );
+        assert_eq!(
+            effective_voice_endpoint_host("[::1]", "192.168.1.50"),
+            "192.168.1.50"
+        );
+    }
+
+    #[test]
+    fn explicit_non_loopback_or_local_endpoints_are_preserved() {
+        assert_eq!(
+            effective_voice_endpoint_host("media.example.com", "api.example.com"),
+            "media.example.com"
+        );
+        assert_eq!(
+            effective_voice_endpoint_host("10.0.0.20", "192.168.1.50"),
+            "10.0.0.20"
+        );
+        assert_eq!(
+            effective_voice_endpoint_host("localhost", "127.0.0.1"),
+            "localhost"
+        );
+        assert_eq!(
+            effective_voice_endpoint_host("127.0.0.1", "localhost"),
+            "127.0.0.1"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_udp_endpoint_prefers_ipv4_for_localhost() {
+        let handle = tokio::runtime::Handle::current();
+        let addr = resolve_udp_endpoint(&handle, "localhost", 8746)
+            .await
+            .expect("localhost must resolve");
+        assert!(addr.is_ipv4(), "expected IPv4 for localhost, got {addr}");
+        assert_eq!(addr.port(), 8746);
     }
 }

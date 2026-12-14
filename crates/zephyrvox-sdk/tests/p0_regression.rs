@@ -17,8 +17,9 @@ use tokio::{
 };
 use url::Url;
 use zephyrvox_sdk::{
-    AccessToken, ChangePasswordRequest, Client, ClientConfig, ConnectionStatus, Fingerprint,
-    ServerCard, Snowflake, VoiceJoinOptions, VoiceStatus,
+    AccessToken, ChangePasswordRequest, Client, ClientConfig, ClientEvent, ConnectionStatus,
+    Fingerprint, SdkError, ServerCard, Snowflake, VoiceError, VoiceEvent, VoiceJoinOptions,
+    VoiceStatus,
     transport::{
         http::{BoxFuture as HttpFuture, HttpError, HttpRequest, HttpResponse, HttpTransport},
         realtime::{
@@ -503,4 +504,214 @@ async fn p0_shutdown_does_not_deadlock_when_event_stream_is_full() {
         .await
         .expect("shutdown() must not deadlock when EventStream buffer is full")
         .unwrap();
+}
+
+#[tokio::test]
+async fn p0_leave_voice_uses_local_authority_fallback_and_never_sends_empty_payload() {
+    let (in_tx, in_rx) = mpsc::unbounded_channel();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let card = ServerCard::parse("zephyrvox://127.0.0.1:8745?v=1").unwrap();
+    let (client, _events) = Client::new(
+        ClientConfig::new(card)
+            .with_device_id("mac-lan-device")
+            .with_runtime(tokio::runtime::Handle::current())
+            .with_http_transport(Arc::new(MockHttp {
+                voice_port: 8746,
+                reject_password_change: false,
+            }))
+            .with_ws_connector(Arc::new(QueueWsConnector {
+                actions: Arc::new(Mutex::new(vec![Ok(MockWs {
+                    inbound: in_rx,
+                    outbound: out_tx,
+                    closed_flag: Arc::new(AtomicBool::new(false)),
+                })])),
+            })),
+    )
+    .unwrap();
+
+    client.login_with_password("alice", "pw").await.unwrap();
+    client.connect().await.unwrap();
+    drive_ws_live(&in_tx, &mut out_rx, &client).await;
+
+    // 1. Not in voice locally or on server -> leave_voice() MUST be a no-op and send zero WS frames.
+    client.leave_voice().await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(80), out_rx.recv())
+            .await
+            .is_err(),
+        "leave_voice() when out of voice must never send a malformed empty voice.leave frame"
+    );
+
+    // 2. Server reports another device owns voice -> leave_voice() MUST NOT touch another device's session.
+    in_tx
+        .send(WebSocketMessage::Text(
+            r#"{"type":"state.event","data":{"geid":"2","scope":{"type":"server"},"event_type":"voice.authority.updated","server_time":1001,"payload":{"authority":{"channel_id":"100","voice_session_id":"12121212121212121212121212121212","voice_authority_generation":"1","device_id":"other-pc","state":"attached","control_connection_id":"99999999999999999999999999999999","detach_expires_at":null},"previous_voice_session_id":null,"reason":"joined"}}}"#
+                .to_owned(),
+        ))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        client
+            .snapshot()
+            .and_then(|s| s.self_state.voice_authority.as_ref().map(|a| a.device_id.clone()))
+            .as_deref(),
+        Some("other-pc")
+    );
+    client.leave_voice().await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(80), out_rx.recv())
+            .await
+            .is_err(),
+        "leave_voice() must not send voice.leave for another device's voice authority"
+    );
+
+    // 3. Server reports a locally-owned authority even with no local UDP VoiceSession (e.g. cold-start orphan).
+    let orphan_sid = "34343434343434343434343434343434";
+    in_tx
+        .send(WebSocketMessage::Text(format!(
+            r#"{{"type":"state.event","data":{{"geid":"3","scope":{{"type":"server"}},"event_type":"voice.authority.updated","server_time":1002,"payload":{{"authority":{{"channel_id":"100","voice_session_id":"{orphan_sid}","voice_authority_generation":"2","device_id":"mac-lan-device","state":"detached","control_connection_id":null,"detach_expires_at":9999999}},"previous_voice_session_id":"12121212121212121212121212121212","reason":"detached"}}}}}}"#
+        )))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let leave_client = client.clone();
+    let leave_task = tokio::spawn(async move { leave_client.leave_voice().await });
+
+    let leave_frame = match timeout(Duration::from_secs(2), out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        WebSocketMessage::Text(t) => serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+        other => panic!("unexpected frame: {other:?}"),
+    };
+    assert_eq!(leave_frame["type"], "voice.leave");
+    assert_eq!(
+        leave_frame["data"]["voice_session_id"], orphan_sid,
+        "leave_voice() must include the required voice_session_id from local authority fallback"
+    );
+    let req_id = leave_frame["request_id"].as_str().unwrap();
+    in_tx
+        .send(WebSocketMessage::Text(format!(
+            r#"{{"type":"command.ok","request_id":"{req_id}","data":{{"command_type":"voice.leave"}}}}"#
+        )))
+        .unwrap();
+
+    timeout(Duration::from_secs(2), leave_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    client.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn p0_udp_unreachable_emits_error_left_and_releases_server_authority() {
+    let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let voice_port = blackhole.local_addr().unwrap().port();
+    let (in_tx, in_rx) = mpsc::unbounded_channel();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let card = ServerCard::parse("zephyrvox://127.0.0.1:8745?v=1").unwrap();
+    let (client, mut events) = Client::new(
+        ClientConfig::new(card)
+            .with_runtime(tokio::runtime::Handle::current())
+            .with_http_transport(Arc::new(MockHttp {
+                voice_port,
+                reject_password_change: false,
+            }))
+            .with_ws_connector(Arc::new(QueueWsConnector {
+                actions: Arc::new(Mutex::new(vec![Ok(MockWs {
+                    inbound: in_rx,
+                    outbound: out_tx,
+                    closed_flag: Arc::new(AtomicBool::new(false)),
+                })])),
+            })),
+    )
+    .unwrap();
+
+    client.login_with_password("alice", "pw").await.unwrap();
+    client.connect().await.unwrap();
+    drive_ws_live(&in_tx, &mut out_rx, &client).await;
+
+    let sid = "abababababababababababababababab";
+    let join_client = client.clone();
+    let join_task = tokio::spawn(async move {
+        join_client
+            .join_voice(Snowflake::new(100).unwrap(), VoiceJoinOptions::new())
+            .await
+    });
+
+    let join_cmd = match timeout(Duration::from_secs(2), out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        WebSocketMessage::Text(t) => serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+        other => panic!("unexpected frame: {other:?}"),
+    };
+    assert_eq!(join_cmd["type"], "voice.join");
+    let req_id = join_cmd["request_id"].as_str().unwrap();
+    in_tx
+        .send(WebSocketMessage::Text(format!(
+            r#"{{"type":"command.ok","request_id":"{req_id}","data":{{"command_type":"voice.join","action":"created","voice_session_id":"{sid}","channel_id":"100","encrypted":false,"max_payload":1158,"expires_at":9999999}}}}"#
+        )))
+        .unwrap();
+
+    let session = join_task.await.unwrap().unwrap();
+    // Wait for 5s validation_timeout to terminate UDP as Unreachable.
+    let wait_err = timeout(Duration::from_secs(7), session.wait_until_active())
+        .await
+        .expect("UDP path validation must time out cleanly")
+        .expect_err("blackholed UDP must fail wait_until_active");
+    assert!(
+        matches!(wait_err, VoiceError::Unreachable),
+        "expected VoiceError::Unreachable, got {wait_err:?}"
+    );
+
+    // SDK must emit StatusChanged(Unreachable), Error(Voice(Unreachable)), and VoiceEvent::Left,
+    // AND automatically release the server-side authority via a valid WS `voice.leave`.
+    let mut saw_unreachable_status = false;
+    let mut saw_unreachable_error = false;
+    let mut saw_left = false;
+    timeout(Duration::from_secs(2), async {
+        while !(saw_unreachable_status && saw_unreachable_error && saw_left) {
+            match events.recv().await.expect("event stream open") {
+                ClientEvent::Voice(VoiceEvent::StatusChanged {
+                    status: VoiceStatus::Unreachable,
+                    ..
+                }) => saw_unreachable_status = true,
+                ClientEvent::Error(SdkError::Voice(VoiceError::Unreachable)) => {
+                    saw_unreachable_error = true;
+                }
+                ClientEvent::Voice(VoiceEvent::Left { .. }) => saw_left = true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("expected Unreachable status, error, and Left events");
+
+    let auto_leave = match timeout(Duration::from_secs(2), out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        WebSocketMessage::Text(t) => serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+        other => panic!("unexpected frame: {other:?}"),
+    };
+    assert_eq!(auto_leave["type"], "voice.leave");
+    assert_eq!(
+        auto_leave["data"]["voice_session_id"], sid,
+        "automatic voice.leave after Unreachable must include the exact voice_session_id"
+    );
+    let leave_req_id = auto_leave["request_id"].as_str().unwrap();
+    in_tx
+        .send(WebSocketMessage::Text(format!(
+            r#"{{"type":"command.ok","request_id":"{leave_req_id}","data":{{"command_type":"voice.leave"}}}}"#
+        )))
+        .unwrap();
+
+    assert!(client.voice_session().is_none());
+    let _ = blackhole.local_addr();
+    client.shutdown().await.unwrap();
 }
