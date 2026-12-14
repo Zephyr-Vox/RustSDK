@@ -34,6 +34,7 @@ const WAIT: Duration = Duration::from_secs(8);
 struct LiveServerGuard {
     child: Child,
     dir: PathBuf,
+    http_port: u16,
     card: ServerCard,
     activation_code: String,
 }
@@ -57,6 +58,10 @@ fn pick_free_ports() -> (u16, u16) {
 }
 
 fn spawn_live_server(bin: &str) -> LiveServerGuard {
+    spawn_live_server_with_access_ttl(bin, "15m")
+}
+
+fn spawn_live_server_with_access_ttl(bin: &str, access_token_ttl: &str) -> LiveServerGuard {
     let (http_port, voice_port) = pick_free_ports();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -75,7 +80,7 @@ fn spawn_live_server(bin: &str) -> LiveServerGuard {
         r#"jwt_secret = "interop-test-secret-0123456789abcdef0123456789abcdef"
 
 [auth]
-access_token_ttl = "15m"
+access_token_ttl = "{access_token_ttl}"
 refresh_token_ttl = "720h"
 login_rate_limit = 50
 registration_mode = "invite"
@@ -158,6 +163,7 @@ archive_keep = 1
     LiveServerGuard {
         child,
         dir,
+        http_port,
         card: card.unwrap(),
         activation_code: activation_code.unwrap(),
     }
@@ -906,5 +912,250 @@ async fn live_community_server_all_domains_avatar_and_password_revocation() {
 
     owner_dev2.shutdown().await.unwrap();
     bob.shutdown().await.unwrap();
+    owner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires ZEPHYRVOX_INTEROP_BIN pointing to compiled CommunityServer zephyrd"]
+async fn live_community_server_auth_update_and_voice_attach_recovery() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::copy_bidirectional;
+    use tokio::net::{TcpListener as AsyncTcpListener, TcpStream as AsyncTcpStream};
+    use tokio::task::JoinHandle;
+
+    let bin = env::var("ZEPHYRVOX_INTEROP_BIN")
+        .expect("set ZEPHYRVOX_INTEROP_BIN to compiled zephyrd path");
+    // Short 3s access token TTL forces live HTTP refresh + WS `auth.update` around ~2.25s,
+    // and guarantees the server would close the WS by 3s if `auth.update` failed.
+    let server = spawn_live_server_with_access_ttl(&bin, "3s");
+    let handle = tokio::runtime::Handle::current();
+
+    // Transparent TCP pass-through proxy in front of zephyrd TLS port so we can cleanly
+    // sever the live WebSocket transport without modifying TLS or UDP.
+    let proxy_listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let upstream_port = server.http_port;
+    let active_relays: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+    let relays_bg = Arc::clone(&active_relays);
+    let proxy_accept_task = tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = proxy_listener.accept().await {
+            let relays_inner = Arc::clone(&relays_bg);
+            let relay = tokio::spawn(async move {
+                if let Ok(mut outbound) =
+                    AsyncTcpStream::connect(("127.0.0.1", upstream_port)).await
+                {
+                    let _ = copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+            relays_inner.lock().unwrap().push(relay);
+        }
+    });
+
+    let fp = server
+        .card
+        .fingerprint()
+        .expect("live server card must carry TLS SPKI fingerprint");
+    let proxied_card = ServerCard::parse(&format!(
+        "zephyrvoxs://127.0.0.1:{proxy_port}?v=1&fp={}",
+        fp.to_hex()
+    ))
+    .unwrap();
+
+    let (owner, mut owner_events) = Client::new(
+        ClientConfig::new(proxied_card)
+            .with_runtime(handle.clone())
+            .with_device_id("interop-renew-owner"),
+    )
+    .unwrap();
+    let owner_login = owner
+        .activate_and_login(
+            ActivateRequest::new(server.activation_code.as_str(), "owner", "OwnerPass#12345")
+                .with_nickname("Owner"),
+        )
+        .await
+        .unwrap();
+    let owner_id = owner_login.user.id;
+
+    let invite = owner
+        .api()
+        .admin()
+        .create_invite(CreateInviteRequest::default())
+        .await
+        .unwrap()
+        .data;
+    let voice_ch = owner
+        .api()
+        .channels()
+        .create(CreateChannelRequest {
+            group_id: None,
+            name: "Long Session Voice".to_owned(),
+            mode: ChannelMode::Voice,
+            temporary: false,
+            visibility: Visibility::Public,
+            capacity: 8,
+            position: 1,
+            pinned: false,
+        })
+        .await
+        .unwrap()
+        .data;
+
+    let (peer, _) = Client::new(
+        ClientConfig::new(server.card.clone())
+            .with_runtime(handle.clone())
+            .with_device_id("interop-renew-peer"),
+    )
+    .unwrap();
+    peer.register_and_login(
+        RegisterRequest::new("bob", "BobPass#12345")
+            .with_nickname("Bob")
+            .with_invite(invite.code),
+    )
+    .await
+    .unwrap();
+
+    owner.connect().await.unwrap();
+    timeout(WAIT, owner.wait_until_live()).await.unwrap().unwrap();
+    peer.connect().await.unwrap();
+    timeout(WAIT, peer.wait_until_live()).await.unwrap().unwrap();
+
+    let owner_voice = owner
+        .join_voice(voice_ch.id, VoiceJoinOptions::new())
+        .await
+        .unwrap();
+    let peer_voice = peer
+        .join_voice(voice_ch.id, VoiceJoinOptions::new())
+        .await
+        .unwrap();
+    timeout(WAIT, owner_voice.wait_until_active())
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(WAIT, peer_voice.wait_until_active())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let mut peer_media_rx = peer_voice.subscribe_media();
+    owner_voice
+        .try_send_media(OutboundMedia {
+            stream_type: StreamTypeId::MIC,
+            media_seq: 1,
+            payload: b"before-auth-renewal".as_slice().into(),
+        })
+        .unwrap();
+    let pkt1 = timeout(WAIT, peer_media_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(pkt1.speaker_id, owner_id);
+    assert_eq!(pkt1.payload.as_ref(), b"before-auth-renewal");
+
+    // Drain initial join/connect events before measuring renewal stability.
+    while owner_events.try_recv().is_ok() {}
+
+    let ctrl_before = owner.control_connection_id().unwrap();
+    let peer_ctrl_before = peer.control_connection_id().unwrap();
+    let sid_before = owner_voice.session_id();
+
+    // 1. Cross the 3s access token TTL: both clients must renew in-place via `auth.update`
+    //    using `access_token` without disconnecting WS or dropping UDP voice.
+    tokio::time::sleep(Duration::from_millis(3_800)).await;
+
+    assert_eq!(
+        owner.control_connection_id(),
+        Some(ctrl_before),
+        "owner WS must renew access token in-place without reconnecting"
+    );
+    assert_eq!(
+        peer.control_connection_id(),
+        Some(peer_ctrl_before),
+        "peer WS must renew access token in-place without reconnecting"
+    );
+    assert_eq!(owner.voice_status(), VoiceStatus::Active);
+    assert_eq!(peer.voice_status(), VoiceStatus::Active);
+    assert_eq!(owner_voice.session_id(), sid_before);
+    assert!(owner_voice.is_current());
+
+    while let Ok(ev) = owner_events.try_recv() {
+        assert!(
+            !matches!(
+                ev,
+                ClientEvent::Error(_)
+                    | ClientEvent::ConnectionStatusChanged(ConnectionStatus::Reconnecting)
+            ),
+            "unexpected reconnect/error during live in-place auth.update renewal: {ev:?}"
+        );
+    }
+
+    owner_voice
+        .try_send_media(OutboundMedia {
+            stream_type: StreamTypeId::MIC,
+            media_seq: 2,
+            payload: b"after-auth-renewal".as_slice().into(),
+        })
+        .unwrap();
+    let pkt2 = timeout(WAIT, peer_media_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(pkt2.speaker_id, owner_id);
+    assert_eq!(pkt2.payload.as_ref(), b"after-auth-renewal");
+
+    // 2. Sever owner's live WS TCP stream via the proxy: owner must reconnect with a new
+    //    control_connection_id, send `voice.attach`, parse CommunityServer's real
+    //    `{command_type, voice_session_id, channel_id, expires_at}` ACK, and keep the
+    //    exact same UDP session active without dropping out of voice.
+    let mut owner_state_rx = owner.state_rx();
+    {
+        let mut relays = active_relays.lock().unwrap();
+        for relay in relays.drain(..) {
+            relay.abort();
+        }
+    }
+
+    timeout(WAIT, async {
+        loop {
+            let reattached = {
+                let current_ctrl = owner.control_connection_id();
+                let snap = owner_state_rx.borrow();
+                let authority_attached = snap
+                    .as_ref()
+                    .and_then(|s| s.self_state.voice_authority.as_ref())
+                    .is_some_and(|a| {
+                        a.voice_session_id == sid_before
+                            && a.control_connection_id().is_some()
+                            && a.control_connection_id() != Some(ctrl_before)
+                            && current_ctrl == a.control_connection_id()
+                    });
+                authority_attached && owner.connection_status() == ConnectionStatus::Live
+            };
+            if reattached {
+                break;
+            }
+            owner_state_rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("owner must reconnect WS and reattach existing voice session via voice.attach");
+
+    assert_ne!(owner.control_connection_id(), Some(ctrl_before));
+    assert_eq!(owner.voice_status(), VoiceStatus::Active);
+    assert_eq!(owner_voice.session_id(), sid_before);
+    assert!(
+        owner_voice.is_current(),
+        "voice.attach must preserve the existing UDP voice session handle"
+    );
+
+    owner_voice
+        .try_send_media(OutboundMedia {
+            stream_type: StreamTypeId::MIC,
+            media_seq: 3,
+            payload: b"after-voice-attach".as_slice().into(),
+        })
+        .unwrap();
+    let pkt3 = timeout(WAIT, peer_media_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(pkt3.speaker_id, owner_id);
+    assert_eq!(pkt3.payload.as_ref(), b"after-voice-attach");
+
+    proxy_accept_task.abort();
+    for relay in active_relays.lock().unwrap().drain(..) {
+        relay.abort();
+    }
+    peer.shutdown().await.unwrap();
     owner.shutdown().await.unwrap();
 }

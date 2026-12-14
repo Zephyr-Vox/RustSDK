@@ -387,3 +387,86 @@ async fn p0_close_code_4005_replaced_is_not_reported_as_client_disconnected() {
     );
     assert_eq!(conn.status(), ConnectionStatus::Closed);
 }
+
+#[tokio::test]
+async fn p0_auth_update_uses_access_token_field_and_renews_in_place() {
+    let (in_tx, in_rx) = mpsc::unbounded_channel();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+    let connector = Arc::new(QueueConnector {
+        actions: Arc::new(Mutex::new(vec![Ok(ChannelWs {
+            inbound: in_rx,
+            outbound: out_tx,
+        })])),
+    });
+    let provider = Arc::new(TestProvider {
+        refresh_calls: Arc::new(AtomicUsize::new(0)),
+        snap_gate: None,
+        snap_geid: Arc::new(AtomicUsize::new(0)),
+    });
+    let card = ServerCard::parse("zephyrvox://127.0.0.1:8745?v=1").unwrap();
+    let (conn, _events) = ControlConnection::connect_with_connector(
+        card,
+        RealtimeConfig::default(),
+        connector,
+        provider,
+        StateStore::new(),
+    )
+    .unwrap();
+
+    // Short 2s TTL triggers proactive renewal at 75% (~1.5s) on the live socket.
+    in_tx
+        .send(WebSocketMessage::Text(
+            r#"{"type":"connection.ready","data":{"control_connection_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","access_expires_in_ms":2000,"server_time":1000}}"#
+                .to_owned(),
+        ))
+        .unwrap();
+    let _hello = timeout(Duration::from_secs(2), out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    in_tx
+        .send(WebSocketMessage::Text(
+            r#"{"type":"sync.complete","data":{"sync_id":1,"cursor":"c1","stream_epoch":"11111111111111111111111111111111","geid":"1","state_version":"1"}}"#
+                .to_owned(),
+        ))
+        .unwrap();
+
+    let auth_update_frame = timeout(Duration::from_secs(4), async {
+        loop {
+            match out_rx.recv().await.expect("socket stayed open") {
+                WebSocketMessage::Text(t) => {
+                    let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                    if v["type"] == "auth.update" {
+                        return v;
+                    }
+                }
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .expect("proactive auth.update must fire before access token expires");
+
+    assert_eq!(
+        auth_update_frame["data"]["access_token"], "tok-2",
+        "auth.update must send `access_token` matching Protocol v1 server schema"
+    );
+    assert!(
+        auth_update_frame["data"].get("token").is_none(),
+        "auth.update must not use deprecated `token` field"
+    );
+
+    let req_id = auth_update_frame["request_id"].as_str().unwrap();
+    in_tx
+        .send(WebSocketMessage::Text(format!(
+            r#"{{"type":"command.ok","request_id":"{req_id}","data":{{"command_type":"auth.update","access_expires_in_ms":900000,"access_expires_at":901000,"server_time":1000}}}}"#
+        )))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        conn.status(),
+        ConnectionStatus::Live,
+        "in-place auth.update renewal must keep the WebSocket Live without reconnecting"
+    );
+    conn.disconnect().await;
+}

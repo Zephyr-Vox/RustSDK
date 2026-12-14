@@ -689,6 +689,7 @@ impl ClientInner {
             })
         };
 
+        let mut force_new_rejoin = false;
         if let Some(sid) = existing_sid {
             let attach_res = {
                 let _lock = self.voice_op_lock.lock().await;
@@ -748,6 +749,9 @@ impl ClientInner {
                         }
                         self.stop_local_voice_session().await;
                     }
+                    // Local UDP session was torn down after attach failed, so force the server to
+                    // allocate a fresh session + AEAD key rather than returning a keyless `reused` ack.
+                    force_new_rejoin = true;
                     if !self.config.auto_rejoin_voice {
                         self.emit_event(ClientEvent::Error(SdkError::Realtime(err)));
                         return;
@@ -786,7 +790,7 @@ impl ClientInner {
                 {
                     return;
                 }
-                let mut opts = VoiceJoinOptions::new();
+                let mut opts = VoiceJoinOptions::new().with_force_new(force_new_rejoin);
                 if let Some((muted, deafened)) = *self
                     .voice_self_state
                     .read()

@@ -49,10 +49,12 @@ pub struct VoiceAttachAck {
     pub voice_session_id: VoiceSessionId,
     /// Channel ID where the session remains active.
     pub channel_id: Snowflake,
-    /// Updated voice authority generation.
-    pub voice_authority_generation: VoiceAuthorityGeneration,
-    /// New owning WebSocket control connection ID.
-    pub control_connection_id: ControlConnectionId,
+    /// Updated session expiry timestamp in Unix milliseconds, when reported by the server.
+    pub expires_at: Option<i64>,
+    /// Updated voice authority generation, when reported by the server.
+    pub voice_authority_generation: Option<VoiceAuthorityGeneration>,
+    /// New owning WebSocket control connection ID, when reported by the server.
+    pub control_connection_id: Option<ControlConnectionId>,
 }
 
 /// Acknowledgement for `voice.leave`.
@@ -144,7 +146,7 @@ pub(crate) fn encode_auth_update(request_id: &str, token: &str) -> String {
     serde_json::json!({
         "type": "auth.update",
         "request_id": request_id,
-        "data": { "token": token }
+        "data": { "access_token": token }
     })
     .to_string()
 }
@@ -408,13 +410,18 @@ pub(crate) fn parse_voice_attach_ack(
     struct Wire {
         voice_session_id: VoiceSessionId,
         channel_id: Snowflake,
-        voice_authority_generation: VoiceAuthorityGeneration,
-        control_connection_id: ControlConnectionId,
+        #[serde(default)]
+        expires_at: Option<i64>,
+        #[serde(default)]
+        voice_authority_generation: Option<VoiceAuthorityGeneration>,
+        #[serde(default)]
+        control_connection_id: Option<ControlConnectionId>,
     }
     let w: Wire = serde_json::from_value(data)?;
     Ok(VoiceAttachAck {
         voice_session_id: w.voice_session_id,
         channel_id: w.channel_id,
+        expires_at: w.expires_at,
         voice_authority_generation: w.voice_authority_generation,
         control_connection_id: w.control_connection_id,
     })

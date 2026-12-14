@@ -715,3 +715,167 @@ async fn p0_udp_unreachable_emits_error_left_and_releases_server_authority() {
     let _ = blackhole.local_addr();
     client.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn p0_voice_attach_failure_falls_back_to_force_new_join() {
+    let udp_server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let voice_port = udp_server.local_addr().unwrap().port();
+    let (ws1_in_tx, ws1_in_rx) = mpsc::unbounded_channel();
+    let (ws1_out_tx, mut ws1_out_rx) = mpsc::unbounded_channel();
+    let (ws2_in_tx, ws2_in_rx) = mpsc::unbounded_channel();
+    let (ws2_out_tx, mut ws2_out_rx) = mpsc::unbounded_channel();
+
+    let card = ServerCard::parse("zephyrvox://127.0.0.1:8745?v=1").unwrap();
+    let (client, mut events) = Client::new(
+        ClientConfig::new(card)
+            .with_auto_rejoin_voice(true)
+            .with_runtime(tokio::runtime::Handle::current())
+            .with_http_transport(Arc::new(MockHttp {
+                voice_port,
+                reject_password_change: false,
+            }))
+            .with_ws_connector(Arc::new(QueueWsConnector {
+                actions: Arc::new(Mutex::new(vec![
+                    Ok(MockWs {
+                        inbound: ws1_in_rx,
+                        outbound: ws1_out_tx,
+                        closed_flag: Arc::new(AtomicBool::new(false)),
+                    }),
+                    Ok(MockWs {
+                        inbound: ws2_in_rx,
+                        outbound: ws2_out_tx,
+                        closed_flag: Arc::new(AtomicBool::new(false)),
+                    }),
+                ])),
+            })),
+    )
+    .unwrap();
+
+    client.login_with_password("alice", "pw").await.unwrap();
+    client.connect().await.unwrap();
+    drive_ws_live(&ws1_in_tx, &mut ws1_out_rx, &client).await;
+
+    let sid1 = "11111111111111111111111111111111";
+    let join_client = client.clone();
+    let join_task = tokio::spawn(async move {
+        join_client
+            .join_voice(Snowflake::new(100).unwrap(), VoiceJoinOptions::new())
+            .await
+    });
+    let join_cmd = match timeout(Duration::from_secs(2), ws1_out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        WebSocketMessage::Text(t) => serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+        other => panic!("unexpected frame: {other:?}"),
+    };
+    let req_id = join_cmd["request_id"].as_str().unwrap();
+    ws1_in_tx
+        .send(WebSocketMessage::Text(format!(
+            r#"{{"type":"command.ok","request_id":"{req_id}","data":{{"command_type":"voice.join","action":"created","voice_session_id":"{sid1}","channel_id":"100","encrypted":false,"max_payload":1158,"expires_at":9999999}}}}"#
+        )))
+        .unwrap();
+
+    let sid1_id = zephyrvox_types::VoiceSessionId::parse_hex(sid1).unwrap();
+    let codec1 = PacketCodec::new(sid1_id, None);
+    let mut buf = [0_u8; UDP_MAX_PACKET_SIZE];
+    let (n, peer) = timeout(Duration::from_secs(2), udp_server.recv_from(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        codec1.decode_c2s(&buf[..n]).unwrap(),
+        DecodedC2S::Ping { .. }
+    ));
+    udp_server
+        .send_to(
+            &codec1
+                .encode_s2c_control(1, UdpControlOp::PathConfirmed, &[])
+                .unwrap(),
+            peer,
+        )
+        .await
+        .unwrap();
+
+    let voice1 = join_task.await.unwrap().unwrap();
+    timeout(Duration::from_secs(2), voice1.wait_until_active())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Force WS1 EOF -> reconnects onto WS2 -> background voice.attach runs.
+    drop(ws1_in_tx);
+
+    ws2_in_tx
+        .send(WebSocketMessage::Text(
+            r#"{"type":"connection.ready","data":{"control_connection_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","access_expires_in_ms":900000,"server_time":2000}}"#
+                .to_owned(),
+        ))
+        .unwrap();
+    let _hello2 = timeout(Duration::from_secs(3), ws2_out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    ws2_in_tx
+        .send(WebSocketMessage::Text(
+            r#"{"type":"sync.complete","data":{"sync_id":1,"cursor":"c1","stream_epoch":"11111111111111111111111111111111","geid":"1","state_version":"1"}}"#
+                .to_owned(),
+        ))
+        .unwrap();
+
+    // Reject voice.attach with expired -> recovery must tear down old UDP and rejoin with force_new=true.
+    let attach_cmd = match timeout(Duration::from_secs(2), ws2_out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        WebSocketMessage::Text(t) => serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+        other => panic!("unexpected frame: {other:?}"),
+    };
+    assert_eq!(attach_cmd["type"], "voice.attach");
+    let attach_req = attach_cmd["request_id"].as_str().unwrap();
+    ws2_in_tx
+        .send(WebSocketMessage::Text(format!(
+            r#"{{"type":"command.error","request_id":"{attach_req}","data":{{"command_type":"voice.attach","code":"voice.session_expired","message":"expired","retryable":false}}}}"#
+        )))
+        .unwrap();
+
+    let rejoin_cmd = match timeout(Duration::from_secs(2), ws2_out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        WebSocketMessage::Text(t) => serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+        other => panic!("unexpected frame: {other:?}"),
+    };
+    assert_eq!(rejoin_cmd["type"], "voice.join");
+    assert_eq!(
+        rejoin_cmd["data"]["force_new"], true,
+        "fallback voice.join after failed voice.attach must set force_new=true to avoid keyless reuse"
+    );
+
+    let sid2 = "22222222222222222222222222222222";
+    let rejoin_req = rejoin_cmd["request_id"].as_str().unwrap();
+    ws2_in_tx
+        .send(WebSocketMessage::Text(format!(
+            r#"{{"type":"command.ok","request_id":"{rejoin_req}","data":{{"command_type":"voice.join","action":"created","voice_session_id":"{sid2}","channel_id":"100","encrypted":false,"max_payload":1158,"expires_at":9999999}}}}"#
+        )))
+        .unwrap();
+
+    let mut saw_rejoined = false;
+    timeout(Duration::from_secs(2), async {
+        while !saw_rejoined {
+            if let ClientEvent::Voice(VoiceEvent::Joined { session, .. }) =
+                events.recv().await.expect("events open")
+                && session.session_id().to_hex() == sid2
+            {
+                saw_rejoined = true;
+            }
+        }
+    })
+    .await
+    .expect("expected fresh VoiceEvent::Joined after force_new recovery");
+
+    client.shutdown().await.unwrap();
+}

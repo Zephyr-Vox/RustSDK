@@ -358,7 +358,7 @@ async fn facade_sync_getters_voice_attach_and_clean_shutdown() {
     let attach_req_id = attach_req["request_id"].as_str().unwrap();
     ws2_in_tx
         .send(WebSocketMessage::Text(format!(
-            r#"{{"type":"command.ok","request_id":"{attach_req_id}","data":{{"command_type":"voice.attach","voice_session_id":"{sid_hex}","channel_id":"100","voice_authority_generation":"2","control_connection_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}}}"#
+            r#"{{"type":"command.ok","request_id":"{attach_req_id}","data":{{"command_type":"voice.attach","voice_session_id":"{sid_hex}","channel_id":"100","expires_at":9999999}}}}"#
         )))
         .unwrap();
 
