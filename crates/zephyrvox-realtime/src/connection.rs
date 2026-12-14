@@ -1,19 +1,17 @@
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::{Notify, mpsc, oneshot, watch};
-use zephyrvox_types::{
-    ConnectionStatus, ControlConnectionId, Presence, Snowflake, VoiceSessionId,
-};
+use zephyrvox_types::{ConnectionStatus, ControlConnectionId, Presence, Snowflake, VoiceSessionId};
 use zephyrvox_wire::ServerCard;
 
 use crate::{
     CloseReason, PresenceSetAck, RealtimeConfig, RealtimeError, RealtimeEvent, RealtimeProvider,
     StateStore, TokioTungsteniteConnector, VoiceAttachAck, VoiceJoinAck, VoiceLeaveAck,
-    WebSocketConnector,
+    VoiceStateSetAck, WebSocketConnector,
     engine::{EngineCommand, SharedEngineState, SupervisorArgs, WsCommand, run_supervisor},
     frame::{
         parse_presence_set_ack, parse_voice_attach_ack, parse_voice_join_ack,
-        parse_voice_leave_ack,
+        parse_voice_leave_ack, parse_voice_state_set_ack,
     },
 };
 
@@ -45,7 +43,10 @@ impl ControlConnection {
         provider: Arc<dyn RealtimeProvider>,
         state_store: StateStore,
     ) -> Result<(Self, mpsc::Receiver<RealtimeEvent>), RealtimeError> {
-        let connector = Arc::new(TokioTungsteniteConnector::new(&card, config.connect_timeout)?);
+        let connector = Arc::new(TokioTungsteniteConnector::new(
+            &card,
+            config.connect_timeout,
+        )?);
         Self::connect_with_connector(card, config, connector, provider, state_store)
     }
 
@@ -146,14 +147,34 @@ impl ControlConnection {
         &self,
         channel_id: Snowflake,
         force_new: bool,
+        self_muted: Option<bool>,
+        self_deafened: Option<bool>,
     ) -> Result<VoiceJoinAck, RealtimeError> {
         let data = self
             .send_command(WsCommand::VoiceJoin {
                 channel_id,
                 force_new,
+                self_muted,
+                self_deafened,
             })
             .await?;
         parse_voice_join_ack(data).map_err(|err| RealtimeError::Protocol(err.to_string()))
+    }
+
+    /// Updates the attached voice session's voluntary mute/deafen flags via WS `voice.state.set`.
+    pub async fn voice_state_set(
+        &self,
+        self_muted: bool,
+        self_deafened: bool,
+    ) -> Result<VoiceStateSetAck, RealtimeError> {
+        let normalized_muted = self_muted || self_deafened;
+        let data = self
+            .send_command(WsCommand::VoiceStateSet {
+                self_muted: normalized_muted,
+                self_deafened,
+            })
+            .await?;
+        parse_voice_state_set_ack(data).map_err(|err| RealtimeError::Protocol(err.to_string()))
     }
 
     /// Reclaims a detached UDP voice session after WS reconnect via WS `voice.attach`.
@@ -221,10 +242,7 @@ impl ControlConnection {
     async fn send_command(&self, command: WsCommand) -> Result<serde_json::Value, RealtimeError> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
-            .send(EngineCommand::SendCommand {
-                command,
-                reply: tx,
-            })
+            .send(EngineCommand::SendCommand { command, reply: tx })
             .await
             .map_err(|_| RealtimeError::Closed)?;
         rx.await.map_err(|_| RealtimeError::Closed)?

@@ -20,7 +20,7 @@ use zephyrvox_http::{
 };
 use zephyrvox_realtime::{
     CloseReason, ControlConnection, PresenceSetAck, RealtimeConfig, RealtimeError, RealtimeEvent,
-    StateStore,
+    StateStore, VoiceStateSetAck,
 };
 use zephyrvox_types::{
     ActiveVoiceStreams, ClientState, ConnectionStatus, ControlConnectionId, ErrorCode, Metadata,
@@ -62,6 +62,7 @@ struct ClientInner {
     voice_generation_tx: watch::Sender<u64>,
     voice_slot: RwLock<Option<ActiveVoice>>,
     voice_intent: RwLock<Option<Snowflake>>,
+    voice_self_state: RwLock<Option<(bool, bool)>>,
     voice_status_tx: watch::Sender<VoiceStatus>,
     active_streams_tx: watch::Sender<ActiveVoiceStreams>,
     voice_op_lock: AsyncMutex<()>,
@@ -436,7 +437,7 @@ impl ClientInner {
     async fn join_voice_locked(
         self: &Arc<Self>,
         channel_id: Snowflake,
-        force_new: bool,
+        options: VoiceJoinOptions,
     ) -> Result<(VoiceSession, VoiceEvent), SdkError> {
         let conn = self.require_connection()?;
         let meta = match self.read_metadata() {
@@ -454,7 +455,22 @@ impl ClientInner {
         let previous_channel = previous_session.as_ref().map(VoiceSession::channel_id);
         let owner_control_id = conn.control_connection_id();
 
-        let ack = conn.voice_join(channel_id, force_new).await?;
+        let ack = conn
+            .voice_join(
+                channel_id,
+                options.force_new,
+                options.self_muted,
+                options.self_deafened,
+            )
+            .await?;
+        if options.self_muted.is_some() || options.self_deafened.is_some() {
+            let deafened = options.self_deafened.unwrap_or(false);
+            let muted = options.self_muted.unwrap_or(false) || deafened;
+            *self
+                .voice_self_state
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = Some((muted, deafened));
+        }
 
         // Reuse existing UDP worker seamlessly when server reused or moved our session
         // (preserving strictly monotonic AEAD nonces and zero audio interruption).
@@ -696,7 +712,15 @@ impl ClientInner {
                 {
                     return;
                 }
-                self.join_voice_locked(target_channel, false).await
+                let mut opts = VoiceJoinOptions::new();
+                if let Some((muted, deafened)) = *self
+                    .voice_self_state
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                {
+                    opts = opts.with_self_state(muted, deafened);
+                }
+                self.join_voice_locked(target_channel, opts).await
             };
             match attempt_res {
                 Ok((_, ev)) => {
@@ -779,6 +803,7 @@ impl Client {
             voice_generation_tx,
             voice_slot: RwLock::new(None),
             voice_intent: RwLock::new(None),
+            voice_self_state: RwLock::new(None),
             voice_status_tx,
             active_streams_tx,
             voice_op_lock: AsyncMutex::new(()),
@@ -1189,9 +1214,7 @@ impl Client {
         self.inner().cancel_recovery_task().await;
         let (session, ev) = {
             let _lock = self.inner().voice_op_lock.lock().await;
-            self.inner()
-                .join_voice_locked(channel_id, options.force_new)
-                .await?
+            self.inner().join_voice_locked(channel_id, options).await?
         };
         self.inner().emit_event(ClientEvent::Voice(ev));
         Ok(session)
@@ -1200,6 +1223,27 @@ impl Client {
     /// Moves the active voice session into another voice channel without dropping UDP audio.
     pub async fn move_voice(&self, channel_id: Snowflake) -> Result<VoiceSession, SdkError> {
         self.join_voice(channel_id, VoiceJoinOptions::new()).await
+    }
+
+    /// Updates the active voice session's voluntary microphone mute and speaker deafen flags
+    /// (`voice.state.set`). `self_deafened == true` automatically implies `self_muted == true`.
+    pub async fn set_voice_state(
+        &self,
+        self_muted: bool,
+        self_deafened: bool,
+    ) -> Result<VoiceStateSetAck, SdkError> {
+        self.inner().ensure_not_shutdown()?;
+        let normalized_muted = self_muted || self_deafened;
+        let conn = self.inner().require_connection()?;
+        let ack = conn
+            .voice_state_set(normalized_muted, self_deafened)
+            .await?;
+        *self
+            .inner()
+            .voice_self_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some((ack.self_muted, ack.self_deafened));
+        Ok(ack)
     }
 
     /// Gracefully leaves the active voice channel (stops UDP `BYE`, sends WS `voice.leave`, clears intent).
@@ -1213,10 +1257,11 @@ impl Client {
             let _ = conn.voice_leave(sid).await;
         }
         if let Some(session) = prev {
-            self.inner().emit_event(ClientEvent::Voice(VoiceEvent::Left {
-                channel_id: session.channel_id(),
-                session_id: session.session_id(),
-            }));
+            self.inner()
+                .emit_event(ClientEvent::Voice(VoiceEvent::Left {
+                    channel_id: session.channel_id(),
+                    session_id: session.session_id(),
+                }));
         }
         Ok(())
     }
@@ -1351,14 +1396,17 @@ async fn handle_server_voice_authority_cleared(
     inner.cancel_recovery_task().await;
     let prev = {
         let _lock = inner.voice_op_lock.lock().await;
-        let matches_local = inner.current_voice_session().is_some_and(|s| {
-            previous_session_id.is_none_or(|prev| prev == s.session_id())
-        });
+        let matches_local = inner
+            .current_voice_session()
+            .is_some_and(|s| previous_session_id.is_none_or(|prev| prev == s.session_id()));
         if !matches_local {
             return;
         }
         if hard_revoke {
-            *inner.voice_intent.write().unwrap_or_else(|e| e.into_inner()) = None;
+            *inner
+                .voice_intent
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = None;
         }
         inner.stop_local_voice_session().await
     };
@@ -1450,13 +1498,13 @@ fn map_close_reason_to_sdk_error(reason: Option<CloseReason>) -> SdkError {
         Some(CloseReason::ReconnectExhausted) => {
             SdkError::Realtime(RealtimeError::ReconnectExhausted)
         }
-        Some(CloseReason::ProtocolError(msg)) => {
-            SdkError::Realtime(RealtimeError::Protocol(msg))
+        Some(CloseReason::ProtocolError(msg)) => SdkError::Realtime(RealtimeError::Protocol(msg)),
+        Some(CloseReason::SessionLimitExceeded) => {
+            SdkError::Realtime(RealtimeError::Disconnected {
+                code: Some(WsCloseCode::SessionLimitExceeded),
+                reason: "session limit exceeded".to_owned(),
+            })
         }
-        Some(CloseReason::SessionLimitExceeded) => SdkError::Realtime(RealtimeError::Disconnected {
-            code: Some(WsCloseCode::SessionLimitExceeded),
-            reason: "session limit exceeded".to_owned(),
-        }),
         Some(CloseReason::Replaced) => SdkError::Realtime(RealtimeError::Disconnected {
             code: Some(WsCloseCode::Replaced),
             reason: "replaced by newer connection".to_owned(),

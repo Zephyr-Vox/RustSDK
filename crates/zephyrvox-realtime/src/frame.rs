@@ -62,6 +62,15 @@ pub struct VoiceLeaveAck {
     pub voice_session_id: Option<VoiceSessionId>,
 }
 
+/// Acknowledgement for `voice.state.set` confirming the normalized voluntary mute/deafen flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VoiceStateSetAck {
+    /// Normalized voluntary microphone muted state.
+    pub self_muted: bool,
+    /// Normalized voluntary speaker deafened state.
+    pub self_deafened: bool,
+}
+
 /// Decoded server-to-client Protocol v1 WebSocket frame.
 #[derive(Debug)]
 pub(crate) enum InboundFrame {
@@ -153,13 +162,38 @@ pub(crate) fn encode_voice_join(
     request_id: &str,
     channel_id: Snowflake,
     force_new: bool,
+    self_muted: Option<bool>,
+    self_deafened: Option<bool>,
 ) -> String {
+    let mut data = serde_json::Map::new();
+    data.insert("channel_id".to_owned(), serde_json::json!(channel_id));
+    data.insert("force_new".to_owned(), serde_json::json!(force_new));
+    if let Some(muted) = self_muted {
+        data.insert("self_muted".to_owned(), serde_json::json!(muted));
+    }
+    if let Some(deafened) = self_deafened {
+        data.insert("self_deafened".to_owned(), serde_json::json!(deafened));
+    }
     serde_json::json!({
         "type": "voice.join",
         "request_id": request_id,
+        "data": serde_json::Value::Object(data),
+    })
+    .to_string()
+}
+
+pub(crate) fn encode_voice_state_set(
+    request_id: &str,
+    self_muted: bool,
+    self_deafened: bool,
+) -> String {
+    let normalized_muted = self_muted || self_deafened;
+    serde_json::json!({
+        "type": "voice.state.set",
+        "request_id": request_id,
         "data": {
-            "channel_id": channel_id,
-            "force_new": force_new,
+            "self_muted": normalized_muted,
+            "self_deafened": self_deafened,
         }
     })
     .to_string()
@@ -402,5 +436,22 @@ pub(crate) fn parse_voice_leave_ack(
     let w: Wire = serde_json::from_value(data)?;
     Ok(VoiceLeaveAck {
         voice_session_id: w.voice_session_id,
+    })
+}
+
+pub(crate) fn parse_voice_state_set_ack(
+    data: serde_json::Value,
+) -> Result<VoiceStateSetAck, serde_json::Error> {
+    #[derive(Deserialize)]
+    struct Wire {
+        #[serde(default)]
+        self_muted: bool,
+        #[serde(default)]
+        self_deafened: bool,
+    }
+    let w: Wire = serde_json::from_value(data)?;
+    Ok(VoiceStateSetAck {
+        self_muted: w.self_muted || w.self_deafened,
+        self_deafened: w.self_deafened,
     })
 }

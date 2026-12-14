@@ -58,7 +58,7 @@ pub use zephyrvox_http::{
 
 // Canonical realtime coordination types.
 pub use zephyrvox_realtime::{
-    CloseReason, PresenceSetAck, RealtimeError, ReconnectPolicy, StateStore,
+    CloseReason, PresenceSetAck, RealtimeError, ReconnectPolicy, StateStore, VoiceStateSetAck,
 };
 
 // Canonical voice error types.

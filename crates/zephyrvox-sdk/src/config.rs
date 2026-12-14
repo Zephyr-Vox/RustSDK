@@ -1,6 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
-use zephyrvox_http::{CredentialStore, HttpTransport, MemoryCredentialStore, generate_idempotency_key};
+use zephyrvox_http::{
+    CredentialStore, HttpTransport, MemoryCredentialStore, generate_idempotency_key,
+};
 use zephyrvox_realtime::{ReconnectPolicy, WebSocketConnector};
 use zephyrvox_types::Presence;
 use zephyrvox_wire::ServerCard;
@@ -10,17 +12,32 @@ use zephyrvox_wire::ServerCard;
 pub struct VoiceJoinOptions {
     /// Force-replace an active voice session held by another device.
     pub force_new: bool,
+    /// Optional initial voluntary microphone mute flag (`None` preserves existing state on move).
+    pub self_muted: Option<bool>,
+    /// Optional initial voluntary speaker deafen flag (`None` preserves existing state on move).
+    pub self_deafened: Option<bool>,
 }
 
 impl VoiceJoinOptions {
-    /// Creates default join options (`force_new = false`).
+    /// Creates default join options (`force_new = false`, preserving existing self state on move).
     pub const fn new() -> Self {
-        Self { force_new: false }
+        Self {
+            force_new: false,
+            self_muted: None,
+            self_deafened: None,
+        }
     }
 
     /// Sets `force_new` to take over an active voice session on another device.
     pub const fn with_force_new(mut self, force_new: bool) -> Self {
         self.force_new = force_new;
+        self
+    }
+
+    /// Sets initial voluntary microphone mute and speaker deafen flags (`deafened => muted`).
+    pub const fn with_self_state(mut self, self_muted: bool, self_deafened: bool) -> Self {
+        self.self_muted = Some(self_muted || self_deafened);
+        self.self_deafened = Some(self_deafened);
         self
     }
 }

@@ -35,7 +35,10 @@ fn ids_serialize_as_canonical_strings_and_reject_invalid_values() {
 #[test]
 fn unified_scope_and_enums_preserve_unknown_values() {
     let server = Scope::Server;
-    assert_eq!(serde_json::to_string(&server).unwrap(), r#"{"type":"server"}"#);
+    assert_eq!(
+        serde_json::to_string(&server).unwrap(),
+        r#"{"type":"server"}"#
+    );
 
     let ch_scope = Scope::Channel {
         id: Snowflake::new(99).unwrap(),
@@ -244,11 +247,15 @@ fn client_state_structural_sharing_permissions_and_cascades() {
                     user_id: uid,
                     channel_id: cid,
                     joined_at: 1000,
+                    muted: false,
+                    deafened: false,
                 },
                 VoiceMembership {
                     user_id: other_uid,
                     channel_id: cid,
                     joined_at: 1001,
+                    muted: true,
+                    deafened: false,
                 },
             ],
         },
@@ -265,10 +272,40 @@ fn client_state_structural_sharing_permissions_and_cascades() {
     let roles_ptr_before = Arc::as_ptr(&state.roles);
     let users_ptr_before = Arc::as_ptr(&state.users);
 
+    // Channel member mute/deafen update applies in place without touching unrelated collections.
+    let member_ev: StateEvent = serde_json::from_str(
+        r#"{
+            "geid": "6",
+            "cursor": "cursor_v1b",
+            "scope": {"type": "channel", "id": "100"},
+            "event_type": "channel.member.updated",
+            "server_time": 1999,
+            "payload": {
+                "membership": {
+                    "user_id": "1",
+                    "channel_id": "100",
+                    "joined_at": 1000,
+                    "muted": true,
+                    "deafened": true
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let round_trip = serde_json::to_string(&member_ev).unwrap();
+    let reparsed: StateEvent = serde_json::from_str(&round_trip).unwrap();
+    assert_eq!(reparsed, member_ev);
+    state.apply_event(&member_ev);
+    let updated_member = state.voice_memberships.get(&uid).unwrap();
+    assert!(updated_member.muted);
+    assert!(updated_member.deafened);
+    assert_eq!(Arc::as_ptr(&state.roles), roles_ptr_before);
+    assert_eq!(Arc::as_ptr(&state.users), users_ptr_before);
+
     // Group deletion cascades to child channels and their voice memberships,
     // without cloning unrelated roles or users collections.
     let del_event = StateEvent {
-        geid: Geid::new(6),
+        geid: Geid::new(7),
         cursor: Some(Cursor::new("cursor_v2").unwrap()),
         scope: Scope::Group { id: gid },
         causation_id: None,
@@ -288,7 +325,7 @@ fn client_state_structural_sharing_permissions_and_cascades() {
     // Voice authority update parses detached -> null cleanly.
     let auth_ev: StateEvent = serde_json::from_str(
         r#"{
-            "geid": "7",
+            "geid": "8",
             "cursor": "cursor_v3",
             "scope": {"type": "server"},
             "event_type": "voice.authority.updated",

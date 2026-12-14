@@ -91,7 +91,9 @@ impl WebSocketSession for MockWsSession {
     }
 
     fn close(&mut self, code: u16, reason: String) -> RtFuture<'_, Result<(), RealtimeError>> {
-        let _ = self.outbound.send(WebSocketMessage::Close(Some((code, reason))));
+        let _ = self
+            .outbound
+            .send(WebSocketMessage::Close(Some((code, reason))));
         Box::pin(async { Ok(()) })
     }
 }
@@ -168,7 +170,10 @@ async fn facade_sync_getters_voice_attach_and_clean_shutdown() {
     assert_eq!(meta.voice.endpoint.port, voice_port);
     assert!(client.metadata().is_some());
 
-    client.login_with_password("alice", "secret123").await.unwrap();
+    client
+        .login_with_password("alice", "secret123")
+        .await
+        .unwrap();
     client.connect().await.unwrap();
 
     // Complete WS1 handshake.
@@ -201,13 +206,18 @@ async fn facade_sync_getters_voice_attach_and_clean_shutdown() {
         }
     }
     assert_eq!(client.connection_status(), ConnectionStatus::Live);
-    assert_eq!(client.snapshot().unwrap().self_user().unwrap().nickname, "Alice");
+    assert_eq!(
+        client.snapshot().unwrap().self_user().unwrap().nickname,
+        "Alice"
+    );
 
-    // Join voice via WS voice.join + real loopback UDP PATH_CONFIRMED!
+    // Join voice via WS voice.join (carrying initial self_muted=true) + real loopback UDP PATH_CONFIRMED!
     let ch_id = Snowflake::new(100).unwrap();
     let join_client = client.clone();
     let join_handle = tokio::spawn(async move {
-        join_client.join_voice(ch_id, VoiceJoinOptions::new()).await
+        join_client
+            .join_voice(ch_id, VoiceJoinOptions::new().with_self_state(true, false))
+            .await
     });
 
     let join_req_text = match timeout(Duration::from_secs(2), ws1_out_rx.recv())
@@ -219,6 +229,8 @@ async fn facade_sync_getters_voice_attach_and_clean_shutdown() {
         other => panic!("expected voice.join, got {other:?}"),
     };
     assert_eq!(join_req_text["type"], "voice.join");
+    assert_eq!(join_req_text["data"]["self_muted"], true);
+    assert_eq!(join_req_text["data"]["self_deafened"], false);
     let req_id = join_req_text["request_id"].as_str().unwrap();
     let sid_hex = "cccccccccccccccccccccccccccccccc";
     ws1_in_tx
@@ -235,7 +247,10 @@ async fn facade_sync_getters_voice_attach_and_clean_shutdown() {
         .await
         .unwrap()
         .unwrap();
-    assert!(matches!(codec.decode_c2s(&buf[..n]).unwrap(), DecodedC2S::Ping { .. }));
+    assert!(matches!(
+        codec.decode_c2s(&buf[..n]).unwrap(),
+        DecodedC2S::Ping { .. }
+    ));
     let token = [0x55_u8; 16];
     udp_server
         .send_to(
@@ -280,6 +295,30 @@ async fn facade_sync_getters_voice_attach_and_clean_shutdown() {
     .await
     .unwrap();
     assert_eq!(client.voice_status(), VoiceStatus::Active);
+
+    // Send WS voice.state.set (deafened=true normalizes self_muted=true).
+    let state_client = client.clone();
+    let state_handle = tokio::spawn(async move { state_client.set_voice_state(false, true).await });
+    let state_req = match timeout(Duration::from_secs(2), ws1_out_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        WebSocketMessage::Text(t) => serde_json::from_str::<serde_json::Value>(&t).unwrap(),
+        other => panic!("expected voice.state.set, got {other:?}"),
+    };
+    assert_eq!(state_req["type"], "voice.state.set");
+    assert_eq!(state_req["data"]["self_muted"], true);
+    assert_eq!(state_req["data"]["self_deafened"], true);
+    let state_req_id = state_req["request_id"].as_str().unwrap();
+    ws1_in_tx
+        .send(WebSocketMessage::Text(format!(
+            r#"{{"type":"command.ok","request_id":"{state_req_id}","data":{{"command_type":"voice.state.set","self_muted":true,"self_deafened":true}}}}"#
+        )))
+        .unwrap();
+    let state_ack = state_handle.await.unwrap().unwrap();
+    assert!(state_ack.self_muted);
+    assert!(state_ack.self_deafened);
 
     // Abrupt WS1 drop -> WS2 reconnects -> background voice.attach reclaims session seamlessly!
     ws1_in_tx

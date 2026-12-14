@@ -26,7 +26,7 @@ pub use config::{RealtimeConfig, ReconnectPolicy};
 pub use connection::ControlConnection;
 pub use engine::RealtimeEvent;
 pub use error::{CloseReason, RealtimeError};
-pub use frame::{PresenceSetAck, VoiceAttachAck, VoiceJoinAck, VoiceLeaveAck};
+pub use frame::{PresenceSetAck, VoiceAttachAck, VoiceJoinAck, VoiceLeaveAck, VoiceStateSetAck};
 pub use provider::{BoxFuture, RealtimeProvider};
 pub use state_store::StateStore;
 pub use transport::{

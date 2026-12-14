@@ -182,6 +182,12 @@ pub struct VoiceMembership {
     pub channel_id: Snowflake,
     /// Join timestamp in Unix milliseconds.
     pub joined_at: i64,
+    /// Public effective microphone muted state (voluntary self-mute or active server voice mute).
+    #[serde(default)]
+    pub muted: bool,
+    /// Voluntary speaker deafened state.
+    #[serde(default)]
+    pub deafened: bool,
 }
 
 /// Active moderation mute affecting the authenticated user.
@@ -494,6 +500,8 @@ pub enum StateEventKind {
     SelfUpdated(SelfState),
     /// A user joined a voice channel (`channel.member.joined`).
     ChannelMemberJoined(VoiceMembership),
+    /// A voice channel member's effective mute/deafen state changed (`channel.member.updated`).
+    ChannelMemberUpdated(VoiceMembership),
     /// A user left a voice channel (`channel.member.left`).
     ChannelMemberLeft {
         /// Departing user ID.
@@ -559,6 +567,7 @@ impl StateEventKind {
             Self::PresenceUpdated(_) => "presence.updated",
             Self::SelfUpdated(_) => "self.updated",
             Self::ChannelMemberJoined(_) => "channel.member.joined",
+            Self::ChannelMemberUpdated(_) => "channel.member.updated",
             Self::ChannelMemberLeft { .. } => "channel.member.left",
             Self::VoiceAuthorityUpdated { .. } => "voice.authority.updated",
             Self::ModerationMuteUpdated { .. } => "moderation.mute.updated",
@@ -792,6 +801,14 @@ fn parse_event_kind(
             let p: Payload = serde_json::from_value(payload)?;
             Ok(StateEventKind::ChannelMemberJoined(p.membership))
         }
+        "channel.member.updated" => {
+            #[derive(Deserialize)]
+            struct Payload {
+                membership: VoiceMembership,
+            }
+            let p: Payload = serde_json::from_value(payload)?;
+            Ok(StateEventKind::ChannelMemberUpdated(p.membership))
+        }
         "channel.member.left" => {
             #[derive(Deserialize)]
             struct Payload {
@@ -896,7 +913,9 @@ fn serialize_event_kind(kind: &StateEventKind) -> Result<serde_json::Value, serd
         | StateEventKind::PresenceUpdated(u) => Ok(serde_json::json!({ "user": u })),
         StateEventKind::UserDeleted { id } => Ok(serde_json::json!({ "id": id })),
         StateEventKind::SelfUpdated(s) => Ok(serde_json::json!({ "self": s })),
-        StateEventKind::ChannelMemberJoined(m) => Ok(serde_json::json!({ "membership": m })),
+        StateEventKind::ChannelMemberJoined(m) | StateEventKind::ChannelMemberUpdated(m) => {
+            Ok(serde_json::json!({ "membership": m }))
+        }
         StateEventKind::ChannelMemberLeft {
             user_id,
             channel_id,
@@ -1122,11 +1141,7 @@ impl ClientState {
                 if self.channels.contains_key(id) {
                     Arc::make_mut(&mut self.channels).remove(id);
                 }
-                if self
-                    .voice_memberships
-                    .values()
-                    .any(|m| m.channel_id == *id)
-                {
+                if self.voice_memberships.values().any(|m| m.channel_id == *id) {
                     Arc::make_mut(&mut self.voice_memberships).retain(|_, m| m.channel_id != *id);
                 }
             }
@@ -1154,7 +1169,8 @@ impl ClientState {
             StateEventKind::SelfUpdated(self_state) => {
                 self.self_state = Arc::new(self_state.clone());
             }
-            StateEventKind::ChannelMemberJoined(membership) => {
+            StateEventKind::ChannelMemberJoined(membership)
+            | StateEventKind::ChannelMemberUpdated(membership) => {
                 Arc::make_mut(&mut self.voice_memberships)
                     .insert(membership.user_id, Arc::new(membership.clone()));
             }

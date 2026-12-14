@@ -21,7 +21,7 @@ use crate::{
     frame::{
         InboundFrame, decode_inbound_frame, encode_auth_update, encode_presence_set,
         encode_sync_hello, encode_voice_attach, encode_voice_join, encode_voice_leave,
-        parse_auth_update_ack,
+        encode_voice_state_set, parse_auth_update_ack,
     },
 };
 
@@ -72,12 +72,18 @@ pub(crate) enum WsCommand {
     VoiceJoin {
         channel_id: Snowflake,
         force_new: bool,
+        self_muted: Option<bool>,
+        self_deafened: Option<bool>,
     },
     VoiceAttach {
         voice_session_id: VoiceSessionId,
     },
     VoiceLeave {
         voice_session_id: Option<VoiceSessionId>,
+    },
+    VoiceStateSet {
+        self_muted: bool,
+        self_deafened: bool,
     },
 }
 
@@ -88,9 +94,17 @@ impl WsCommand {
             Self::VoiceJoin {
                 channel_id,
                 force_new,
-            } => encode_voice_join(req_id, *channel_id, *force_new),
-            Self::VoiceAttach { voice_session_id } => encode_voice_attach(req_id, *voice_session_id),
+                self_muted,
+                self_deafened,
+            } => encode_voice_join(req_id, *channel_id, *force_new, *self_muted, *self_deafened),
+            Self::VoiceAttach { voice_session_id } => {
+                encode_voice_attach(req_id, *voice_session_id)
+            }
             Self::VoiceLeave { voice_session_id } => encode_voice_leave(req_id, *voice_session_id),
+            Self::VoiceStateSet {
+                self_muted,
+                self_deafened,
+            } => encode_voice_state_set(req_id, *self_muted, *self_deafened),
         }
     }
 }
@@ -692,11 +706,8 @@ impl<'a> SessionRunner<'a> {
                 } else {
                     None
                 };
-                let hello = encode_sync_hello(
-                    self.current_sync_id,
-                    &cursor,
-                    init_presence.as_ref(),
-                );
+                let hello =
+                    encode_sync_hello(self.current_sync_id, &cursor, init_presence.as_ref());
                 if let Err(err) = self.send_ws(WebSocketMessage::Text(hello)).await {
                     return Some(SessionExit::Reconnect {
                         code: None,
@@ -776,7 +787,11 @@ impl<'a> SessionRunner<'a> {
                 Some(SessionExit::CleanDisconnect(None))
             }
             Some(EngineCommand::Disconnect { shutdown, ack }) => {
-                let reason = if shutdown { "shutdown" } else { "client disconnect" };
+                let reason = if shutdown {
+                    "shutdown"
+                } else {
+                    "client disconnect"
+                };
                 self.close_ws_bounded(reason).await;
                 Some(if shutdown {
                     SessionExit::Shutdown(ack)
@@ -883,7 +898,9 @@ impl<'a> SessionRunner<'a> {
                         refresh_token_gen: Some(self.active_token_gen),
                         retry_after: None,
                     }),
-                    Some(WsCloseCode::Replaced) => Some(SessionExit::Terminal(CloseReason::Replaced)),
+                    Some(WsCloseCode::Replaced) => {
+                        Some(SessionExit::Terminal(CloseReason::Replaced))
+                    }
                     Some(WsCloseCode::SessionLimitExceeded) => {
                         Some(SessionExit::Terminal(CloseReason::SessionLimitExceeded))
                     }
@@ -978,9 +995,12 @@ impl<'a> SessionRunner<'a> {
                 if self.snapshot_task.is_some() || sync_id != self.current_sync_id {
                     return None;
                 }
-                self.sup
-                    .state_store
-                    .advance_sync_complete(cursor, stream_epoch, geid, state_version);
+                self.sup.state_store.advance_sync_complete(
+                    cursor,
+                    stream_epoch,
+                    geid,
+                    state_version,
+                );
                 let is_resync = self.reached_live_once;
                 self.is_live = true;
                 self.reached_live_once = true;
@@ -1161,9 +1181,9 @@ impl<'a> SessionRunner<'a> {
             self.renewal_deadline = None;
             let p = Arc::clone(&self.sup.provider);
             let current_gen = self.active_token_gen;
-            self.renewal_task = Some(tokio::spawn(async move {
-                p.refresh_access(current_gen).await
-            }));
+            self.renewal_task = Some(tokio::spawn(
+                async move { p.refresh_access(current_gen).await },
+            ));
         }
 
         None
