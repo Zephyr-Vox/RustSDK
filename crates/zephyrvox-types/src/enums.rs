@@ -253,8 +253,6 @@ string_enum! {
         UserUpdate => "user.update",
         /// Delete user accounts.
         UserDelete => "user.delete",
-        /// Kick or ban/unban users.
-        UserKick => "user.kick",
         /// Create, list, and delete invite codes.
         InviteManage => "invite.manage",
         /// Create channel groups.
@@ -273,6 +271,8 @@ string_enum! {
         ChannelAnnounce => "channel.announce",
         /// Create, update, or remove moderation mutes.
         MemberMute => "member.mute",
+        /// Kick members out of voice channels.
+        MemberKick => "member.kick",
     }
 }
 
@@ -281,8 +281,6 @@ string_enum! {
     pub enum AuthRevokedReason {
         /// Session ended via logout.
         LoggedOut => "logged_out",
-        /// Administrator kicked the user.
-        Kicked => "kicked",
         /// Administrator banned the user.
         Banned => "banned",
         /// User changed their own password.

@@ -326,19 +326,6 @@ impl<'a> UserApi<'a> {
             .await
     }
 
-    /// Kicks a user, terminating their active sessions and voice (`POST /api/v1/users/:id/kick`).
-    pub async fn kick(&self, user_id: Snowflake) -> Result<ApiResponse<()>, HttpError> {
-        self.client
-            .send_no_content_authed(
-                HttpMethod::Post,
-                &format!("users/{user_id}/kick"),
-                None::<&()>,
-                None,
-                true,
-            )
-            .await
-    }
-
     /// Bans a user (`POST /api/v1/users/:id/ban`).
     pub async fn ban(&self, user_id: Snowflake) -> Result<ApiResponse<()>, HttpError> {
         self.client

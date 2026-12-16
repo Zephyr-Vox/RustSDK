@@ -262,4 +262,21 @@ impl<'a> ChannelApi<'a> {
             )
             .await
     }
+
+    /// Kicks a member out of a voice channel (`POST /api/v1/channels/:id/members/:user_id/kick`).
+    pub async fn kick_member(
+        &self,
+        channel_id: Snowflake,
+        user_id: Snowflake,
+    ) -> Result<ApiResponse<()>, HttpError> {
+        self.client
+            .send_no_content_authed(
+                HttpMethod::Post,
+                &format!("channels/{channel_id}/members/{user_id}/kick"),
+                None::<&()>,
+                None,
+                true,
+            )
+            .await
+    }
 }

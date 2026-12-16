@@ -21,12 +21,13 @@ use tokio::{sync::watch, time::timeout};
 use zephyrvox_sdk::{
     AccessPrincipal, ActivateRequest, ActivityPrivacy, ActivityType, AuthRevokedReason,
     ChangePasswordRequest, ChannelAccessGrant, ChannelMode, Client, ClientConfig, ClientEvent,
-    CloseReason, ConnectionStatus, CreateBindingRequest, CreateChannelRequest, CreateGroupRequest,
+    ConnectionStatus, CreateBindingRequest, CreateChannelRequest, CreateGroupRequest,
     CreateInviteRequest, CreateMuteRequest, CreateRoleRequest, ErrorCode, Fingerprint,
     ListBindingsQuery, ListChannelsQuery, ListMutesQuery, MuteKind, OutboundMedia, PageQuery,
     Presence, PresenceActivity, PresenceStatus, RegisterRequest, RegistrationMode, RoleKey, Scope,
     ServerCard, StreamTypeId, UpdateGroupRequest, UpdateMuteRequest, UpdateProfileRequest,
-    UpdateRoleRequest, UploadProgress, Visibility, VoiceJoinOptions, VoiceStatus,
+    UpdateRoleRequest, UploadProgress, Visibility, VoiceAuthorityReason, VoiceEvent,
+    VoiceJoinOptions, VoiceStatus,
 };
 
 const WAIT: Duration = Duration::from_secs(8);
@@ -601,20 +602,28 @@ async fn live_community_server_full_protocol_v1_interoperability() {
     owner.leave_voice().await.unwrap();
     assert_eq!(owner.voice_status(), VoiceStatus::Closed);
 
-    // 8. Owner kicks peer -> peer receives strongly typed AuthRevoked(Kicked)
-    //    and terminal CloseReason::AuthRevoked(Kicked), and stops local UDP voice!
-    owner.api().users().kick(peer_id).await.unwrap();
+    // 8. Owner kicks peer from voice channel -> peer stops local UDP voice with
+    //    VoiceEvent::Revoked(Kicked), stays Live/signed-in, and can immediately rejoin!
+    owner
+        .api()
+        .channels()
+        .kick_member(voice_ch_1.id, peer_id)
+        .await
+        .unwrap();
 
-    let mut got_kicked = false;
-    let mut got_closed_kicked = false;
+    let mut got_voice_kicked = false;
     timeout(WAIT, async {
-        while !(got_kicked && got_closed_kicked) {
+        while !got_voice_kicked {
             match peer_events.recv().await {
-                Some(ClientEvent::AuthRevoked(AuthRevokedReason::Kicked)) => {
-                    got_kicked = true;
+                Some(ClientEvent::Voice(VoiceEvent::Revoked {
+                    channel_id,
+                    reason: VoiceAuthorityReason::Kicked,
+                    ..
+                })) if channel_id == voice_ch_1.id => {
+                    got_voice_kicked = true;
                 }
-                Some(ClientEvent::Closed(CloseReason::AuthRevoked(AuthRevokedReason::Kicked))) => {
-                    got_closed_kicked = true;
+                Some(ClientEvent::AuthRevoked(_)) | Some(ClientEvent::Closed(_)) => {
+                    panic!("channel voice kick must not revoke auth or close WS");
                 }
                 Some(_) => {}
                 None => break,
@@ -623,13 +632,21 @@ async fn live_community_server_full_protocol_v1_interoperability() {
     })
     .await
     .unwrap();
-    assert!(got_kicked, "peer must emit strongly typed ClientEvent::AuthRevoked(Kicked)");
-    assert!(got_closed_kicked, "peer must emit Closed(AuthRevoked(Kicked))");
-    assert_eq!(
-        peer.last_terminal_error(),
-        Some(CloseReason::AuthRevoked(AuthRevokedReason::Kicked))
-    );
+    assert!(got_voice_kicked, "peer must emit VoiceEvent::Revoked(Kicked)");
     assert_eq!(peer.voice_status(), VoiceStatus::Closed);
+    assert_eq!(peer.connection_status(), ConnectionStatus::Live);
+    peer.api().users().me().await.unwrap();
+
+    let rejoined_voice = peer
+        .join_voice(voice_ch_1.id, VoiceJoinOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(rejoined_voice.channel_id(), voice_ch_1.id);
+    timeout(WAIT, rejoined_voice.wait_until_active())
+        .await
+        .unwrap()
+        .unwrap();
+    peer.leave_voice().await.unwrap();
 
     peer.shutdown().await.unwrap();
     owner.shutdown().await.unwrap();

@@ -11,8 +11,8 @@ use tokio::{
 use url::Url;
 use zephyrvox_sdk::{
     AccessToken, AuthRevokedReason, Client, ClientConfig, ClientEvent, CloseReason,
-    ConnectionStatus, ServerCard, Snowflake, VoiceEvent, VoiceJoinOptions, VoiceStatus,
-    WsCloseCode,
+    ConnectionStatus, ServerCard, Snowflake, VoiceAuthorityReason, VoiceEvent, VoiceJoinOptions,
+    VoiceStatus, WsCloseCode,
     transport::{
         http::{BoxFuture as HttpFuture, HttpError, HttpRequest, HttpResponse, HttpTransport},
         realtime::{
@@ -376,16 +376,43 @@ async fn facade_sync_getters_voice_attach_and_clean_shutdown() {
     }
     assert_eq!(client.voice_status(), VoiceStatus::Active);
 
-    // Server sends auth.revoked(kicked) -> emits typed ClientEvent::AuthRevoked and stops voice!
+    // 1. Server kicks user from voice channel -> emits VoiceEvent::Revoked(Kicked)
+    //    and stops local UDP voice while keeping the control connection Live!
+    ws2_in_tx
+        .send(WebSocketMessage::Text(format!(
+            r#"{{"type":"state.event","data":{{"geid":"2","cursor":"cursor_2","scope":{{"type":"server"}},"event_type":"voice.authority.updated","server_time":2001,"payload":{{"authority":null,"previous_voice_session_id":"{sid_hex}","reason":"kicked"}}}}}}"#
+        )))
+        .unwrap();
+
+    let mut saw_voice_kicked = false;
+    while !saw_voice_kicked {
+        if matches!(
+            timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            ClientEvent::Voice(VoiceEvent::Revoked {
+                reason: VoiceAuthorityReason::Kicked,
+                ..
+            })
+        ) {
+            saw_voice_kicked = true;
+        }
+    }
+    assert_eq!(client.voice_status(), VoiceStatus::Closed);
+    assert!(client.voice_session().is_none());
+    assert_eq!(client.connection_status(), ConnectionStatus::Live);
+
+    // 2. Server sends auth.revoked(banned) -> emits typed ClientEvent::AuthRevoked and terminates!
     ws2_in_tx
         .send(WebSocketMessage::Text(
-            r#"{"type":"auth.revoked","data":{"reason":"kicked"}}"#.to_owned(),
+            r#"{"type":"auth.revoked","data":{"reason":"banned"}}"#.to_owned(),
         ))
         .unwrap();
     ws2_in_tx
         .send(WebSocketMessage::Close(Some((
             WsCloseCode::AuthRevoked.as_u16(),
-            "kicked".to_owned(),
+            "banned".to_owned(),
         ))))
         .unwrap();
 
@@ -397,8 +424,8 @@ async fn facade_sync_getters_voice_attach_and_clean_shutdown() {
             .unwrap()
             .unwrap()
         {
-            ClientEvent::AuthRevoked(AuthRevokedReason::Kicked) => saw_revoked = true,
-            ClientEvent::Closed(CloseReason::AuthRevoked(AuthRevokedReason::Kicked)) => {
+            ClientEvent::AuthRevoked(AuthRevokedReason::Banned) => saw_revoked = true,
+            ClientEvent::Closed(CloseReason::AuthRevoked(AuthRevokedReason::Banned)) => {
                 saw_closed = true
             }
             _ => {}
